@@ -2,11 +2,11 @@
 import { ref, watch, computed, onUnmounted } from 'vue'
 import { CalendarDate, Time, today, getLocalTimeZone } from '@internationalized/date'
 import { useTripVoice, useVoiceModalState } from '~/composables/useTripVoice'
-import { useVoiceBookingSync, type VoiceBookingForm } from '~/composables/useVoiceBookingSync'
+import { useVoiceBookingSync, type VoiceBookingForm, type CskhHandoffEvent } from '~/composables/useVoiceBookingSync'
 import { customerService } from '~/services/customer.service'
 import { orderService } from '~/services/order.service'
+import { aiVoiceService, type AiVoiceCreateOrderResponse } from '~/services/ai-voice.service'
 import type { CreateOrderByAjaxPayload } from '~/type'
-import type { AiVoiceCreateOrderResponse } from '~/services/ai-voice.service'
 
 interface Props {
   modelValue?: boolean
@@ -34,9 +34,11 @@ const isOpen = computed({
 const voice = useTripVoice()
 const sync = useVoiceBookingSync({
   onManualFieldChange: (changes) => {
-    voice.sendManualUpdate(changes)
+    voice.sendManualUpdate(changes, sync.missingFields.value)
   }
 })
+voice.setToolHandler(sync.handleToolCall)
+voice.setResumeContextProvider(sync.getResumeContext)
 
 // Người dùng sửa tay một trường -> đánh dấu bảo vệ, tránh AI ghi đè
 const handleFieldInput = (key: keyof VoiceBookingForm, event: Event) => {
@@ -51,16 +53,18 @@ const stopSpeechListener = voice.onSpeechDelta((delta) => {
 
 // Trạng thái cục bộ modal
 const isRequestingPermission = ref(false)
-const showOrderConfirmStep = ref(false)
+const showOtpStep = ref(false)
 const isSubmittingOrder = ref(false)
 const orderSuccessData = ref<AiVoiceCreateOrderResponse | null>(null)
 const orderSubmitError = ref<string | null>(null)
 const formError = ref<string | null>(null)
+const copiedOrderCode = ref(false)
 
 // Bước xác thực OTP — dùng chung API với luồng đặt tay (OrderContactModal)
-const showOtpStep = ref(false)
 const otpValue = ref<string[]>([])
 const otpLoading = ref(false)
+const otpSending = ref(false)
+const otpSent = ref(false)
 const otpError = ref<string | null>(null)
 const resendCooldown = ref(0)
 let resendTimer: ReturnType<typeof setInterval> | null = null
@@ -70,10 +74,10 @@ const { token, setAuth, syncMe } = useAuth()
 // Người dùng chủ động nhập tay (bỏ qua bước chờ kết nối giọng nói)
 const isManualEntry = ref(false)
 const isVoiceBootstrapping = ref(false)
-const showConversation = ref(true)
+const cskhSubmitted = ref(false)
 let voiceBootstrapTimer: ReturnType<typeof setTimeout> | null = null
 
-// Form khách hàng bổ sung khi đặt đơn
+// Form khách hàng bổ sung khi xác nhận đặt đơn
 const customerName = ref('')
 const customerPhone = ref('')
 
@@ -137,7 +141,19 @@ const departureDateLabel = computed(() => {
   if (!sync.bookingForm.date) return 'Chọn ngày khởi hành'
   const date = new Date(`${sync.bookingForm.date}T00:00:00`)
   if (Number.isNaN(date.getTime())) return 'Chọn ngày khởi hành'
-  return new Intl.DateTimeFormat('vi-VN', { dateStyle: 'full' }).format(date)
+  return new Intl.DateTimeFormat('vi-VN', {
+    weekday: 'long',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric'
+  }).format(date)
+})
+
+const departureShortDate = computed(() => {
+  if (!sync.bookingForm.date) return ''
+  const [year, month, day] = sync.bookingForm.date.split('-')
+  if (!year || !month || !day) return sync.bookingForm.date
+  return `${day}/${month}/${year}`
 })
 
 // ─── Trạng thái kết nối / skeleton ───────────────────────
@@ -151,7 +167,6 @@ const clearVoiceBootstrapTimer = () => {
 const beginVoiceBootstrap = () => {
   isVoiceBootstrapping.value = true
   clearVoiceBootstrapTimer()
-  // Nếu máy chủ/giọng nói phản hồi chậm, tối đa 12s sau vẫn mở form để khách nhập tay
   voiceBootstrapTimer = setTimeout(() => {
     isVoiceBootstrapping.value = false
   }, 12000)
@@ -166,7 +181,6 @@ const showConnectingSkeleton = computed(() =>
   voice.permissionStatus.value === 'granted'
   && isVoiceBootstrapping.value
   && !isManualEntry.value
-  && !showOrderConfirmStep.value
   && !showOtpStep.value
   && !orderSuccessData.value
 )
@@ -178,7 +192,6 @@ watch(
   }
 )
 
-// Khi OpenAI lỗi -> thoát skeleton ngay để hiện thông báo lỗi rõ ràng
 watch(
   () => voice.voiceError.value,
   (err) => {
@@ -192,35 +205,43 @@ const startVoiceFromManual = async () => {
   await voice.startSession()
 }
 
+const resumeVoiceSession = async () => {
+  isManualEntry.value = false
+  beginVoiceBootstrap()
+  await voice.resumeSession(sync.getResumeContext())
+}
+
 const useManualEntry = () => {
   endVoiceBootstrap()
   isManualEntry.value = true
   voice.permissionStatus.value = 'granted'
+  voice.clearVoiceError()
   ensureDefaultDateTime()
 }
 
 const showVoiceStatus = computed(() =>
   voice.permissionStatus.value === 'granted'
-  && !showOrderConfirmStep.value
   && !showOtpStep.value
   && !orderSuccessData.value
 )
 
-const voiceConnectionLabel = computed(() => {
-  if (voice.isConnected.value) return 'Đang nghe'
-  if (voice.isConnecting.value) return 'Đang kết nối...'
-  if (voice.voiceError.value) return 'Lỗi kết nối'
-  return isManualEntry.value ? 'Nhập tay' : 'Đã dừng'
-})
+const hasSessionInterruption = computed(() =>
+  Boolean(voice.voiceError.value || voice.sessionEndedReason.value === 'timeout' || voice.sessionEndedReason.value === 'disconnected')
+)
 
-const voiceStatusText = computed(() => {
-  if (voice.isConnected.value) {
-    if (voice.assistantTranscript.value) return voice.assistantTranscript.value
-    if (voice.speakerMode.value === 'user') return 'Đang nghe bạn nói...'
-    return 'Bạn cứ nói điểm đón, điểm đến và giờ đi.'
+const activeCskhHandoff = computed<CskhHandoffEvent | null>(() => {
+  if (sync.cskhHandoff.value) return sync.cskhHandoff.value
+  const ev = voice.cskhHandoffEvent.value
+  if (!ev) return null
+  return {
+    reason: typeof ev.reason === 'string' && ev.reason.trim()
+      ? ev.reason.trim()
+      : 'Yêu cầu vượt phạm vi báo giá tự động. Chuyên viên điều phối Happy Trip sẽ báo giá và xác nhận trong 3 phút.',
+    summary: typeof ev.summary === 'string' ? ev.summary : undefined,
+    customerName: typeof ev.customerName === 'string' ? ev.customerName : undefined,
+    customerPhone: typeof ev.customerPhone === 'string' ? ev.customerPhone : undefined,
+    requestedAt: typeof ev.requestedAt === 'string' ? ev.requestedAt : new Date().toISOString()
   }
-  if (voice.isConnecting.value) return voice.statusMessage.value || 'Đang kết nối trợ lý Trip...'
-  return voice.statusMessage.value || 'Nhấn "Kết nối" để bắt đầu lại phiên đàm thoại.'
 })
 
 const replayAssistant = () => {
@@ -228,11 +249,33 @@ const replayAssistant = () => {
   if (text) voice.speakTrip(text)
 }
 
+const submitCskhHandoff = () => {
+  cskhSubmitted.value = true
+}
+
+// ─── Trạng thái xác minh điểm đón / điểm đến / liên hệ ──
+const pickupStatus = computed(() => {
+  const f = sync.bookingForm
+  if (!f.pickupArea || !f.pickupWard) return { ok: false, label: 'Thiếu điểm đón' }
+  if (!f.pickupDetail?.trim()) return { ok: false, label: 'Thiếu số nhà' }
+  return { ok: true, label: 'Đã xác minh' }
+})
+
+const dropoffStatus = computed(() => {
+  const f = sync.bookingForm
+  if (!f.dropoffArea || !f.dropoffWard) return { ok: false, label: 'Thiếu điểm đến' }
+  if (!f.dropoffDetail?.trim()) return { ok: false, label: 'Thiếu số nhà' }
+  return { ok: true, label: 'Đã xác minh' }
+})
+
+const contactRecorded = computed(() =>
+  Boolean(sync.bookingForm.customer_phone?.trim() && sync.bookingForm.customer_phone.trim().length >= 9)
+)
+
 // ─── Tiêu đề & mô tả modal đồng bộ theo từng bước ────────
 const modalTitle = computed(() => {
-  if (orderSuccessData.value) return 'Đặt xe thành công!'
-  if (showOtpStep.value) return 'Xác nhận mã OTP'
-  if (showOrderConfirmStep.value) return 'Xác nhận thông tin đặt chuyến'
+  if (orderSuccessData.value) return 'Đặt xe thành công'
+  if (showOtpStep.value) return 'Xác nhận SĐT & Nhập mã OTP'
   if (voice.permissionStatus.value !== 'granted') return 'Cấp quyền Microphone'
   if (showConnectingSkeleton.value) return 'Đang kết nối trợ lý Trip'
   return 'Đặt xe bằng giọng nói'
@@ -240,8 +283,7 @@ const modalTitle = computed(() => {
 
 const modalDescription = computed(() => {
   if (orderSuccessData.value) return 'Chuyến đi của bạn đã được ghi nhận trên hệ thống Happy Trip.'
-  if (showOtpStep.value) return 'Nhập mã OTP đã gửi về số điện thoại để hoàn tất đặt chuyến.'
-  if (showOrderConfirmStep.value) return 'Nhập họ tên và số điện thoại để nhận mã OTP xác nhận chuyến đi.'
+  if (showOtpStep.value) return 'Kiểm tra thông tin liên hệ và nhập mã OTP để hoàn tất đặt chuyến.'
   if (voice.permissionStatus.value !== 'granted') return 'Cho phép sử dụng micro để trò chuyện với AI Trip.'
   if (showConnectingSkeleton.value) return 'Vui lòng chờ trong giây lát để bắt đầu phiên đàm thoại.'
   return 'Nói điểm đón, điểm đến và giờ đi tự nhiên để nhận báo giá tức thì.'
@@ -251,26 +293,26 @@ const modalDescription = computed(() => {
 watch(isOpen, async (newVal) => {
   if (newVal) {
     orderSuccessData.value = null
-    showOrderConfirmStep.value = false
     showOtpStep.value = false
     otpValue.value = []
     otpError.value = null
+    otpSent.value = false
     resendCooldown.value = 0
     clearResendTimer()
     orderSubmitError.value = null
     formError.value = null
     isManualEntry.value = false
     isVoiceBootstrapping.value = false
+    cskhSubmitted.value = false
+    copiedOrderCode.value = false
     ensureDefaultDateTime()
 
-    // Kiểm tra trạng thái quyền
     const status = await voice.checkPermission()
     if (status === 'granted') {
       beginVoiceBootstrap()
       await voice.startSession()
     }
   } else {
-    // Khi đóng modal -> dừng phiên đàm thoại và giải phóng micro
     endVoiceBootstrap()
     voice.stopSession()
     voice.releaseMicrophone()
@@ -278,6 +320,7 @@ watch(isOpen, async (newVal) => {
     clearResendTimer()
     otpValue.value = []
     showOtpStep.value = false
+    otpSent.value = false
     resendCooldown.value = 0
   }
 })
@@ -303,17 +346,6 @@ const handleRequestPermission = async () => {
   }
 }
 
-// Mở bước xác nhận đặt xe
-const handleOpenOrderConfirm = () => {
-  orderSubmitError.value = null
-  customerName.value = sync.bookingForm.customer_name || 'Khách hàng'
-  customerPhone.value = sync.bookingForm.customer_phone || ''
-  // Kết thúc phiên đàm thoại & giải phóng micro khi chuyển sang bước xác nhận
-  endVoiceBootstrap()
-  voice.releaseMicrophone()
-  showOrderConfirmStep.value = true
-}
-
 // ─── OTP (dùng chung API với luồng đặt tay OrderContactModal) ──
 function clearResendTimer() {
   if (resendTimer) {
@@ -333,60 +365,100 @@ function startResendCooldown() {
 
 const normalizePhone = (value: string) => value.trim().replace(/\s+/g, '')
 
-/** Xác nhận thông tin -> gửi OTP về số điện thoại, chuyển sang bước nhập OTP */
-const handleConfirmOrder = async () => {
+const sendOtpToPhone = async () => {
   const phone = normalizePhone(customerPhone.value)
   if (!phone || phone.length < 9) {
-    orderSubmitError.value = 'Vui lòng nhập số điện thoại hợp lệ (tối thiểu 9 chữ số)'
-    return
+    otpError.value = 'Vui lòng nhập số điện thoại hợp lệ (tối thiểu 9 chữ số).'
+    return false
   }
 
-  isSubmittingOrder.value = true
+  otpSending.value = true
+  otpError.value = null
   orderSubmitError.value = null
-
   try {
     sync.updateField('customer_name', customerName.value.trim() || 'Khách hàng')
     sync.updateField('customer_phone', phone)
-
     await customerService.sendLoginOtp(phone)
-
-    showOrderConfirmStep.value = false
-    showOtpStep.value = true
+    otpSent.value = true
     otpValue.value = []
-    otpError.value = null
     startResendCooldown()
+    return true
   } catch (err: unknown) {
-    orderSubmitError.value = extractErrorMessage(
+    otpError.value = extractErrorMessage(
       err,
       'Không thể gửi mã OTP. Vui lòng kiểm tra số điện thoại và thử lại.'
     )
+    return false
   } finally {
-    isSubmittingOrder.value = false
+    otpSending.value = false
+  }
+}
+
+// Mở bước xác nhận SĐT & OTP (State 3a)
+const handleOpenOtpStep = async () => {
+  orderSubmitError.value = null
+  otpError.value = null
+  customerName.value = sync.bookingForm.customer_name?.trim() || 'Khách hàng'
+  customerPhone.value = sync.bookingForm.customer_phone?.trim() || ''
+
+  endVoiceBootstrap()
+  voice.releaseMicrophone()
+  showOtpStep.value = true
+
+  const phone = normalizePhone(customerPhone.value)
+  if (phone.length >= 9) {
+    await sendOtpToPhone()
+  } else {
+    otpSent.value = false
   }
 }
 
 /** Gửi lại OTP */
 const handleResendOtp = async () => {
-  if (resendCooldown.value > 0 || otpLoading.value) return
-  const phone = normalizePhone(customerPhone.value)
-  if (!phone) return
+  if (resendCooldown.value > 0 || otpLoading.value || otpSending.value) return
+  await sendOtpToPhone()
+}
 
-  otpLoading.value = true
-  otpError.value = null
+/** Chuẩn hóa tên tỉnh/thành & phường/xã khớp catalog trước khi tạo đơn thật */
+const resolveCatalogLocation = async (
+  area: string,
+  ward: string,
+  role: 'pickup' | 'dropoff'
+): Promise<{ area: string, ward: string }> => {
+  const cleanArea = area.trim()
+  const cleanWard = ward.trim()
+  if (!cleanArea && !cleanWard) return { area: cleanArea, ward: cleanWard }
   try {
-    await customerService.sendLoginOtp(phone)
-    otpValue.value = []
-    startResendCooldown()
-  } catch (err: unknown) {
-    otpError.value = extractErrorMessage(err, 'Không thể gửi lại OTP. Vui lòng thử lại sau.')
-  } finally {
-    otpLoading.value = false
+    const res = await aiVoiceService.resolveLocation({
+      area: cleanArea,
+      ward: cleanWard,
+      role
+    })
+    if (res?.found || res?.supported) {
+      return {
+        area: (res.area || res.city || cleanArea).trim(),
+        ward: (res.ward || cleanWard).trim()
+      }
+    }
+  } catch {
+    // Giữ nguyên giá trị hiện có nếu API resolve-location tạm lỗi
   }
+  return { area: cleanArea, ward: cleanWard }
 }
 
 /** Xác thực OTP rồi tạo đơn đặt xe — dùng đúng API đặt tay order/by-ajax */
 const handleVerifyOtp = async () => {
   const phone = normalizePhone(customerPhone.value)
+  if (!phone || phone.length < 9) {
+    otpError.value = 'Vui lòng nhập số điện thoại hợp lệ (tối thiểu 9 chữ số).'
+    return
+  }
+
+  if (!otpSent.value) {
+    await sendOtpToPhone()
+    return
+  }
+
   const otp = otpValue.value.join('')
   if (otp.length < 6) return
 
@@ -394,7 +466,10 @@ const handleVerifyOtp = async () => {
   otpError.value = null
 
   try {
-    // 1. Xác thực OTP (giống OrderContactModal) -> nhận token khách hàng
+    sync.updateField('customer_name', customerName.value.trim() || 'Khách hàng')
+    sync.updateField('customer_phone', phone)
+
+    // 1. Xác thực OTP -> nhận token khách hàng
     const res = await customerService.verifyLoginOtp(phone, otp)
     const authToken = res?.token || ''
 
@@ -407,22 +482,30 @@ const handleVerifyOtp = async () => {
       setAuth(authToken, res.customer)
     }
 
-    // 2. Tạo đơn qua API đặt tay (có token OTP) — KHÔNG dùng luồng partner/admin duyệt
+    // 2. Chuẩn hóa tên catalog & kiểm tra báo giá thật
     const form = sync.bookingForm
+    const calc = sync.calculationResult.value
+    const priceGuestAfter = calc?.price || calc?.discount_price || calc?.original_price
+    if (!priceGuestAfter || priceGuestAfter <= 0) {
+      otpError.value = 'Chưa có báo giá hợp lệ từ hệ thống. Vui lòng quay lại để tính giá.'
+      return
+    }
+
+    const [pickupResolved, dropoffResolved] = await Promise.all([
+      resolveCatalogLocation(form.pickupArea, form.pickupWard, 'pickup'),
+      resolveCatalogLocation(form.dropoffArea, form.dropoffWard, 'dropoff')
+    ])
+
     const serviceId = form.car?.includes('7')
       ? '66947cea17482239472b88e8'
       : '66947d0917482239472b9807'
 
-    const calc = sync.calculationResult.value
-    const priceGuestAfter = calc?.price || calc?.discount_price || calc?.original_price
-      || (form.car?.includes('7') ? 1100000 : 900000)
-
     const payload: CreateOrderByAjaxPayload = {
-      departure_city: form.pickupArea,
-      departure_dictrict: form.pickupWard,
+      departure_city: pickupResolved.area,
+      departure_dictrict: pickupResolved.ward,
       departure_address_1: form.pickupDetail || 'LH',
-      destination_city: form.dropoffArea,
-      destination_dictrict: form.dropoffWard,
+      destination_city: dropoffResolved.area,
+      destination_dictrict: dropoffResolved.ward,
       destination_address_1: form.dropoffDetail || 'LH',
       date_of_destination: form.date
         ? `${form.date}T${form.time || '07:00'}:00`
@@ -465,12 +548,12 @@ const handleVerifyOtp = async () => {
   }
 }
 
-/** Quay lại bước nhập thông tin */
-const handleBackToContact = () => {
+/** Quay lại form State 1 */
+const handleBackToForm = () => {
   showOtpStep.value = false
-  showOrderConfirmStep.value = true
   otpValue.value = []
   otpError.value = null
+  otpSent.value = false
   clearResendTimer()
   resendCooldown.value = 0
   if (token.value && !sync.bookingForm.customer_phone) {
@@ -478,10 +561,24 @@ const handleBackToContact = () => {
   }
 }
 
+const handleCopyOrderCode = async () => {
+  const code = orderSuccessData.value?.short_id || orderSuccessData.value?.order_id
+  if (!code || typeof navigator === 'undefined' || !navigator.clipboard) return
+  try {
+    await navigator.clipboard.writeText(code)
+    copiedOrderCode.value = true
+    setTimeout(() => {
+      copiedOrderCode.value = false
+    }, 2000)
+  } catch {
+    // bỏ qua nếu trình duyệt chặn clipboard
+  }
+}
+
 // ─── Nút hành động chính trên form ───────────────────────
 const carOptions = [
-  { value: '5 chỗ', label: 'Xe 5 chỗ', hint: 'Tối đa 4 khách · Sedan', icon: 'i-lucide-car' },
-  { value: '7 chỗ', label: 'Xe 7 chỗ', hint: 'Tối đa 6 khách · MPV/SUV', icon: 'i-lucide-car-front' }
+  { value: '5 chỗ', label: '5 chỗ', icon: 'i-lucide-car' },
+  { value: '7 chỗ', label: '7 chỗ', icon: 'i-lucide-car-front' }
 ]
 
 const hasPrice = computed(() => {
@@ -489,10 +586,10 @@ const hasPrice = computed(() => {
   return Boolean(result && (result.price || result.discount_price || result.original_price))
 })
 
-const primaryButtonLabel = computed(() => {
+const primaryActionLabel = computed(() => {
   if (sync.isCalculating.value) return 'Đang tính giá...'
-  if (hasPrice.value) return `Đặt chuyến • ${sync.formattedPrice.value}`
-  return 'Nhập thông tin để xem giá'
+  if (hasPrice.value) return 'Đặt chuyến ngay'
+  return 'Xem báo giá'
 })
 
 const handlePrimaryAction = async () => {
@@ -513,7 +610,7 @@ const handlePrimaryAction = async () => {
     return
   }
 
-  if (!form.pickupDetail || !form.dropoffDetail) {
+  if (!form.pickupDetail?.trim() || !form.dropoffDetail?.trim()) {
     formError.value = 'Vui lòng nhập số nhà, tên đường cho điểm đón và điểm đến.'
     return
   }
@@ -528,7 +625,7 @@ const handlePrimaryAction = async () => {
     return
   }
 
-  handleOpenOrderConfirm()
+  await handleOpenOtpStep()
 }
 
 // Đóng modal
@@ -543,219 +640,227 @@ const handleClose = () => {
     v-model:open="isOpen"
     :title="modalTitle"
     :description="modalDescription"
-    :dismissible="!isSubmittingOrder"
+    :dismissible="!isSubmittingOrder && !otpLoading"
     :ui="{
-      content: 'w-[calc(100vw-0.5rem)] sm:max-w-[560px] max-h-[calc(100dvh-0.5rem)] sm:max-h-[calc(100dvh-4rem)] rounded-2xl bg-white/95 backdrop-blur-md border border-white/60 shadow-2xl ring-0 overflow-hidden p-0 divide-y-0',
+      content: 'w-[calc(100vw-0.5rem)] sm:max-w-[680px] max-h-[calc(100dvh-0.5rem)] sm:max-h-[calc(100dvh-3rem)] rounded-2xl bg-white ring-1 ring-slate-900/5 shadow-[0_24px_60px_-15px_rgba(15,23,42,0.18)] overflow-hidden p-0 divide-y-0',
       overlay: 'bg-slate-950/60 backdrop-blur-[2px]'
     }"
   >
     <template #content>
-      <div class="flex max-h-[inherit] flex-col">
-        <!-- Thanh trên cùng: trạng thái trợ lý, kết thúc cuộc gọi & đóng -->
-        <div class="flex shrink-0 items-center gap-2 border-b border-slate-100 bg-white/85 px-3 py-2 backdrop-blur-sm sm:px-4">
+      <div class="flex max-h-[inherit] flex-col bg-white text-slate-900">
+        <!-- ========================================== -->
+        <!-- HEADER 1 HÀNG GỌN                          -->
+        <!-- ========================================== -->
+        <div class="flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 bg-white px-4 py-3 sm:px-5">
+          <!-- Header cho State 1 & State 2 -->
           <template v-if="showVoiceStatus">
-            <template v-if="isManualEntry && !voice.isConnected.value">
-              <div class="flex size-7 shrink-0 items-center justify-center rounded-full bg-slate-100 text-slate-500">
+            <div class="flex min-w-0 items-center gap-2.5">
+              <!-- Pill trạng thái -->
+              <span
+                v-if="voice.isConnected.value"
+                class="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700"
+              >
+                <span class="size-2 rounded-full bg-emerald-500" />
+                Đang nghe
+              </span>
+              <span
+                v-else-if="voice.isConnecting.value"
+                class="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-700"
+              >
+                <span class="size-2 animate-pulse rounded-full bg-amber-500" />
+                Đang kết nối
+              </span>
+              <span
+                v-else-if="hasSessionInterruption"
+                class="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700"
+              >
+                <span class="size-2 rounded-full bg-red-500" />
+                Lỗi kết nối
+              </span>
+              <span
+                v-else-if="isManualEntry"
+                class="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700"
+              >
                 <UIcon
                   name="i-lucide-keyboard"
-                  class="size-4"
+                  class="size-3.5 text-slate-500"
                 />
-              </div>
-              <p class="min-w-0 flex-1 truncate text-[11px] font-semibold text-slate-600">
-                Đang nhập thông tin bằng tay
-              </p>
-              <UButton
-                size="xs"
-                variant="soft"
-                color="primary"
-                icon="i-lucide-mic"
-                label="Bật trợ lý"
-                class="shrink-0 cursor-pointer"
-                @click="startVoiceFromManual"
-              />
-            </template>
-            <template v-else>
-              <div class="relative flex size-7 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
-                <UIcon
-                  name="i-lucide-bot"
-                  class="size-4"
-                />
-                <span
-                  class="absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full ring-2 ring-white"
-                  :class="voice.isConnected.value ? 'bg-emerald-500' : 'bg-amber-500 animate-pulse'"
-                />
-              </div>
-              <div class="min-w-0 flex-1">
-                <div class="flex items-center gap-1.5">
-                  <span class="truncate text-[11px] font-bold text-slate-800">Trợ lý Trip</span>
-                  <span
-                    class="shrink-0 text-[10px] font-semibold"
-                    :class="voice.isConnected.value ? 'text-emerald-600' : 'text-amber-600'"
-                  >
-                    {{ voiceConnectionLabel }}
-                  </span>
-                </div>
-                <p class="truncate text-[11px] text-slate-500">
-                  {{ voiceStatusText }}
-                </p>
-              </div>
-
-              <div
-                v-if="!showConnectingSkeleton"
-                class="flex shrink-0 items-center gap-1"
+                Nhập tay
+              </span>
+              <span
+                v-else
+                class="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600"
               >
-                <div class="hidden h-4 items-end gap-[2px] sm:flex">
-                  <div
-                    v-for="(height, idx) in voice.waveformData.value.slice(0, 8)"
-                    :key="idx"
-                    class="w-[3px] rounded-full transition-all duration-75"
-                    :style="{ height: `${Math.max(18, Math.min(height, 100))}%` }"
-                    :class="voice.speakerMode.value === 'assistant' ? 'bg-primary' : voice.speakerMode.value === 'user' ? 'bg-emerald-500' : 'bg-slate-300'"
-                  />
-                </div>
-                <UButton
-                  v-if="voice.isConnected.value"
-                  :icon="voice.isMuted.value ? 'i-lucide-mic-off' : 'i-lucide-mic'"
-                  :color="voice.isMuted.value ? 'error' : 'neutral'"
-                  variant="ghost"
-                  size="xs"
-                  :title="voice.isMuted.value ? 'Bật Micro' : 'Tắt Micro'"
-                  :aria-label="voice.isMuted.value ? 'Bật Micro' : 'Tắt Micro'"
-                  @click="voice.toggleMute"
-                />
-                <UButton
-                  v-if="voice.isConnected.value"
-                  icon="i-lucide-phone-off"
-                  color="error"
-                  variant="soft"
-                  size="xs"
-                  label="Dừng"
-                  class="cursor-pointer"
-                  title="Kết thúc cuộc gọi với trợ lý"
-                  @click="voice.stopSession"
-                />
-                <UButton
-                  v-else
-                  icon="i-lucide-mic"
-                  color="primary"
-                  variant="soft"
-                  size="xs"
-                  label="Kết nối"
-                  class="cursor-pointer"
-                  title="Kết nối lại trợ lý"
-                  @click="startVoiceFromManual"
+                <span class="size-2 rounded-full bg-slate-400" />
+                Đã dừng
+              </span>
+
+              <!-- 5 thanh sóng âm mảnh khi đang nghe -->
+              <div
+                v-if="voice.isConnected.value && !showConnectingSkeleton"
+                class="flex h-4 items-center gap-[3px]"
+                aria-hidden="true"
+              >
+                <div
+                  v-for="(height, idx) in voice.waveformData.value.slice(0, 5)"
+                  :key="idx"
+                  class="w-[2.5px] rounded-full bg-[#ea580c] transition-all duration-75"
+                  :style="{ height: `${Math.max(25, Math.min(height, 100))}%` }"
                 />
               </div>
-            </template>
+              <span
+                v-else-if="hasSessionInterruption"
+                class="truncate text-xs font-semibold text-slate-700"
+              >
+                Trợ lý AI Giọng nói
+              </span>
+            </div>
+
+            <!-- Nhóm nút điều khiển bên phải -->
+            <div class="flex shrink-0 items-center gap-1.5">
+              <template v-if="voice.isConnected.value && !showConnectingSkeleton">
+                <button
+                  type="button"
+                  class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-xl bg-slate-100 px-2.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-200/75"
+                  :class="voice.isMuted.value ? 'bg-red-50 text-red-600 hover:bg-red-100' : ''"
+                  @click="voice.toggleMute"
+                >
+                  <UIcon
+                    :name="voice.isMuted.value ? 'i-lucide-mic-off' : 'i-lucide-mic'"
+                    class="size-3.5"
+                  />
+                  <span>{{ voice.isMuted.value ? 'Bật mic' : 'Tắt mic' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-xl bg-red-50 px-2.5 text-xs font-semibold text-red-600 transition-colors hover:bg-red-100"
+                  @click="voice.stopSession"
+                >
+                  <UIcon
+                    name="i-lucide-phone-off"
+                    class="size-3.5"
+                  />
+                  <span>Dừng</span>
+                </button>
+              </template>
+              <button
+                v-else-if="!showConnectingSkeleton && !voice.isConnecting.value"
+                type="button"
+                class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-xl bg-[#fff7ed] px-2.5 text-xs font-semibold text-[#ea580c] transition-colors hover:bg-orange-100"
+                @click="voice.canResumeSession.value ? resumeVoiceSession() : startVoiceFromManual()"
+              >
+                <UIcon
+                  :name="hasSessionInterruption ? 'i-lucide-rotate-cw' : 'i-lucide-mic'"
+                  class="size-3.5"
+                />
+                <span>{{ hasSessionInterruption ? 'Kết nối lại' : 'Bật trợ lý' }}</span>
+              </button>
+
+              <button
+                type="button"
+                class="inline-flex size-8 cursor-pointer items-center justify-center rounded-xl text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+                aria-label="Đóng cửa sổ đặt xe"
+                @click="handleClose"
+              >
+                <UIcon
+                  name="i-lucide-x"
+                  class="size-4"
+                />
+              </button>
+            </div>
           </template>
+
+          <!-- Header cho State 3a / State 3b / Cấp quyền Mic -->
           <template v-else>
-            <div class="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
+            <div class="flex min-w-0 items-center gap-2.5">
+              <div
+                class="flex size-7 shrink-0 items-center justify-center rounded-full"
+                :class="orderSuccessData ? 'bg-emerald-50 text-emerald-600' : 'bg-[#fff7ed] text-[#ea580c]'"
+              >
+                <UIcon
+                  :name="orderSuccessData ? 'i-lucide-check-circle-2' : showOtpStep ? 'i-lucide-shield-check' : 'i-lucide-mic'"
+                  class="size-4"
+                />
+              </div>
+              <span class="truncate text-sm font-bold text-slate-900">{{ modalTitle }}</span>
+            </div>
+            <button
+              type="button"
+              class="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-xl text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+              aria-label="Đóng cửa sổ đặt xe"
+              @click="handleClose"
+            >
               <UIcon
-                :name="orderSuccessData ? 'i-lucide-check-circle' : showOtpStep ? 'i-lucide-shield-check' : showOrderConfirmStep ? 'i-lucide-clipboard-check' : 'i-lucide-mic'"
+                name="i-lucide-x"
                 class="size-4"
               />
-            </div>
-            <span class="min-w-0 flex-1 truncate text-xs font-bold text-slate-700">{{ modalTitle }}</span>
+            </button>
           </template>
-
-          <UButton
-            icon="i-lucide-x"
-            color="neutral"
-            variant="ghost"
-            size="sm"
-            class="shrink-0 rounded-full bg-white/80 text-slate-500 hover:bg-slate-100 hover:text-slate-700"
-            aria-label="Đóng cửa sổ đặt xe"
-            @click="handleClose"
-          />
         </div>
 
-        <!-- Lỗi kết nối trợ lý AI (không tự chuyển sang Demo/Web Speech) -->
-        <div
-          v-if="voice.voiceError.value && showVoiceStatus"
-          class="shrink-0 px-4 pt-2 sm:px-5"
-        >
-          <UAlert
-            color="error"
-            variant="subtle"
-            icon="i-lucide-triangle-alert"
-            :title="voice.voiceErrorKind.value === 'not_configured' ? 'Trợ lý AI chưa được cấu hình' : 'Không kết nối được trợ lý AI'"
-            :description="voice.voiceError.value"
-            :ui="{ root: 'p-2.5', title: 'text-xs font-bold', description: 'text-[11px] leading-relaxed' }"
-          >
-            <template #actions>
-              <UButton
-                color="error"
-                variant="solid"
-                size="xs"
-                icon="i-lucide-rotate-ccw"
-                label="Thử lại"
-                class="cursor-pointer"
-                @click="startVoiceFromManual"
-              />
-            </template>
-          </UAlert>
-        </div>
-
+        <!-- ========================================== -->
+        <!-- NỘI DUNG CUỘN                              -->
+        <!-- ========================================== -->
         <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-          <!-- ========================================== -->
-          <!-- BƯỚC 1: GATE BẮT BUỘC CẤP QUYỀN MICROPHONE -->
-          <!-- ========================================== -->
+          <!-- BƯỚC 1: GATE CẤP QUYỀN MICROPHONE -->
           <div
             v-if="voice.permissionStatus.value !== 'granted'"
-            class="px-5 pb-6 pt-10 text-center sm:px-6 sm:pb-8"
+            class="px-5 pb-6 pt-8 text-center sm:px-6 sm:pb-8"
           >
-            <div class="relative mx-auto flex size-14 items-center justify-center sm:size-16">
-              <div class="absolute inset-0 rounded-full bg-primary/20 opacity-60 animate-ping" />
-              <div class="relative flex size-14 items-center justify-center rounded-full border-2 border-primary/30 bg-primary/10 text-primary shadow-xs sm:size-16">
+            <div class="relative mx-auto flex size-14 items-center justify-center">
+              <div class="absolute inset-0 animate-ping rounded-full bg-[#ea580c]/20 opacity-60" />
+              <div class="relative flex size-14 items-center justify-center rounded-full bg-[#fff7ed] text-[#ea580c] ring-1 ring-[#ea580c]/30">
                 <UIcon
                   name="i-lucide-mic"
-                  class="size-7 sm:size-8"
+                  class="size-7"
                 />
               </div>
             </div>
 
-            <div class="mx-auto mt-4 max-w-md space-y-1">
+            <div class="mx-auto mt-4 max-w-md space-y-1.5">
               <h3 class="text-base font-bold text-slate-900 sm:text-lg">
                 Cho phép truy cập Microphone
               </h3>
-              <p class="px-2 text-xs leading-relaxed text-slate-500 sm:text-sm">
-                Trò chuyện trực tiếp bằng giọng nói với Trợ lý AI và nhận báo giá tự động cho chuyến đi của bạn.
+              <p class="text-xs leading-relaxed text-slate-500 sm:text-sm">
+                Trò chuyện trực tiếp bằng giọng nói với Trợ lý Trip để nhận báo giá tự động cho chuyến đi của bạn.
               </p>
             </div>
 
-            <div class="mx-auto mt-4 max-w-lg space-y-2 rounded-xl border border-slate-200/80 bg-slate-50 p-3 text-left sm:p-4">
+            <div class="mx-auto mt-5 max-w-lg space-y-2.5 rounded-2xl bg-slate-50/80 p-4 text-left">
               <div class="flex items-center gap-2.5 text-xs text-slate-700">
                 <UIcon
                   name="i-lucide-check-circle-2"
-                  class="size-4 shrink-0 text-primary"
+                  class="size-4 shrink-0 text-[#ea580c]"
                 />
                 <span>Nói điểm đón, điểm đến và giờ đi tự nhiên bằng tiếng Việt</span>
               </div>
               <div class="flex items-center gap-2.5 text-xs text-slate-700">
                 <UIcon
                   name="i-lucide-check-circle-2"
-                  class="size-4 shrink-0 text-primary"
+                  class="size-4 shrink-0 text-[#ea580c]"
                 />
-                <span>Tự động tính cước minh bạch 100% không phát sinh phụ phí</span>
+                <span>Tự động tính cước minh bạch, bao gồm cao tốc, không phát sinh</span>
               </div>
               <div class="flex items-center gap-2.5 text-xs text-slate-700">
                 <UIcon
                   name="i-lucide-check-circle-2"
-                  class="size-4 shrink-0 text-primary"
+                  class="size-4 shrink-0 text-[#ea580c]"
                 />
-                <span>Bảo mật an toàn, chỉ thu âm trực tiếp trong phiên đàm thoại</span>
+                <span>Bảo mật an toàn, chỉ thu âm trực tiếp trong phiên đàm thoại (tối đa 3 phút/phiên)</span>
               </div>
             </div>
 
-            <UAlert
+            <div
               v-if="voice.permissionStatus.value === 'denied'"
-              class="mt-4 text-left"
-              color="error"
-              variant="subtle"
-              icon="i-lucide-alert-triangle"
-              title="Microphone đã bị chặn"
-              description="Nhấn vào biểu tượng Ổ khóa trên thanh địa chỉ URL, chuyển Microphone sang 'Cho phép' và bấm Thử lại."
-            />
+              class="mt-4 rounded-2xl bg-red-50/75 p-3.5 text-left text-xs text-red-700"
+            >
+              <p class="font-bold">
+                Microphone đã bị chặn
+              </p>
+              <p class="mt-0.5 leading-relaxed">
+                Nhấn vào biểu tượng Ổ khóa trên thanh địa chỉ URL, chuyển Microphone sang "Cho phép" và bấm Thử lại.
+              </p>
+            </div>
 
             <div class="mt-5 flex flex-col items-center justify-center gap-2.5 sm:flex-row">
               <UButton
@@ -764,41 +869,39 @@ const handleClose = () => {
                 icon="i-lucide-mic"
                 :loading="isRequestingPermission"
                 :label="voice.permissionStatus.value === 'denied' ? 'Thử lại cấp quyền' : 'Cấp quyền Micro & Bắt đầu'"
-                class="w-full cursor-pointer px-6 font-bold shadow-xs sm:w-auto"
+                class="h-11 w-full cursor-pointer rounded-xl bg-[#ea580c] px-6 font-bold text-white hover:bg-[#c2410c] sm:w-auto"
                 @click="handleRequestPermission"
               />
               <UButton
                 color="neutral"
-                variant="ghost"
-                size="md"
+                variant="outline"
+                size="lg"
                 icon="i-lucide-keyboard"
                 label="Nhập thông tin bằng tay"
-                class="w-full cursor-pointer text-slate-600 sm:w-auto"
+                class="h-11 w-full cursor-pointer rounded-xl bg-white text-slate-700 sm:w-auto"
                 @click="useManualEntry"
               />
             </div>
           </div>
 
-          <!-- ========================================== -->
-          <!-- BƯỚC 2: ĐANG KẾT NỐI - HIỂN THỊ SKELETON   -->
-          <!-- ========================================== -->
+          <!-- BƯỚC 2: ĐANG KẾT NỐI - HIỂN THỊ SKELETON -->
           <div
             v-else-if="showConnectingSkeleton"
-            class="px-4 pb-6 pt-10 sm:px-6 sm:pb-8"
+            class="px-4 pb-6 pt-8 sm:px-6 sm:pb-8"
           >
             <div class="flex flex-col items-center gap-2.5 pb-1 text-center">
-              <div class="relative flex size-14 items-center justify-center rounded-full border-2 border-primary/30 bg-primary/10 text-primary">
-                <span class="absolute inset-0 rounded-full bg-primary/20 opacity-70 animate-ping" />
+              <div class="relative flex size-14 items-center justify-center rounded-full bg-[#fff7ed] text-[#ea580c]">
+                <span class="absolute inset-0 animate-ping rounded-full bg-[#ea580c]/20 opacity-70" />
                 <UIcon
                   name="i-lucide-mic"
                   class="relative size-6"
                 />
               </div>
               <div class="max-w-xs space-y-0.5">
-                <p class="flex items-center justify-center gap-2 text-sm font-bold text-slate-800">
+                <p class="flex items-center justify-center gap-2 text-sm font-bold text-slate-900">
                   <UIcon
                     name="i-lucide-loader-2"
-                    class="size-4 animate-spin text-primary"
+                    class="size-4 animate-spin text-[#ea580c]"
                   />
                   Đang kết nối trợ lý Trip...
                 </p>
@@ -808,56 +911,22 @@ const handleClose = () => {
               </div>
             </div>
 
-            <!-- Skeleton mô phỏng đúng bố cục form -->
             <div
-              class="mt-5 space-y-4"
+              class="mt-5 space-y-3"
               aria-hidden="true"
             >
-              <div class="space-y-2">
-                <div class="flex items-center gap-2">
-                  <USkeleton class="size-5 rounded-md" />
-                  <USkeleton class="h-3 w-24 rounded-md" />
-                </div>
-                <div class="grid grid-cols-2 gap-2">
-                  <USkeleton class="h-9 rounded-md" />
-                  <USkeleton class="h-9 rounded-md" />
-                </div>
-                <USkeleton class="h-9 rounded-md" />
+              <USkeleton class="h-24 rounded-2xl" />
+              <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <USkeleton class="h-32 rounded-2xl" />
+                <USkeleton class="h-32 rounded-2xl" />
               </div>
-
-              <div class="space-y-2">
-                <div class="flex items-center gap-2">
-                  <USkeleton class="size-5 rounded-md" />
-                  <USkeleton class="h-3 w-24 rounded-md" />
-                </div>
-                <div class="grid grid-cols-2 gap-2">
-                  <USkeleton class="h-9 rounded-md" />
-                  <USkeleton class="h-9 rounded-md" />
-                </div>
-                <USkeleton class="h-9 rounded-md" />
-              </div>
-
-              <div class="space-y-2">
-                <USkeleton class="h-3 w-40 rounded-md" />
-                <div class="flex items-center gap-2">
-                  <USkeleton class="h-9 flex-1 rounded-md" />
-                  <USkeleton class="h-9 w-[112px] shrink-0 rounded-md" />
-                </div>
-                <USkeleton class="h-3 w-11/12 rounded-md" />
-              </div>
-
-              <div class="space-y-2">
-                <USkeleton class="h-3 w-16 rounded-md" />
-                <USkeleton class="h-20 rounded-md" />
-              </div>
-
-              <USkeleton class="h-12 rounded-lg" />
+              <USkeleton class="h-14 rounded-2xl" />
             </div>
 
             <div class="mt-4 text-center">
               <button
                 type="button"
-                class="cursor-pointer text-xs font-semibold text-primary hover:underline"
+                class="cursor-pointer text-xs font-semibold text-[#ea580c] hover:underline"
                 @click="useManualEntry"
               >
                 Nhập thông tin bằng tay
@@ -866,518 +935,771 @@ const handleClose = () => {
           </div>
 
           <!-- ========================================== -->
-          <!-- BƯỚC 3: FORM ĐẶT XE (GIỐNG IMAGE 1)        -->
+          <!-- STATE 1 & STATE 2: HỘI THOẠI + FORM / LỖI -->
           <!-- ========================================== -->
-          <div v-else-if="!showOrderConfirmStep && !showOtpStep && !orderSuccessData">
-            <div class="space-y-4 px-4 pb-5 pt-3 sm:px-6 sm:pb-6 sm:pt-4">
-              <!-- Khung hội thoại & nghe lại -->
+          <div
+            v-else-if="!showOtpStep && !orderSuccessData"
+            class="flex flex-col"
+          >
+            <div class="space-y-3.5 px-4 pb-4 pt-3.5 sm:px-5 sm:pb-5">
+              <!-- STATE 2a: KHỐI LỖI / NGẮT PHIÊN 3 PHÚT -->
               <div
-                v-if="!isManualEntry || voice.assistantTranscript.value || voice.userTranscript.value"
-                class="overflow-hidden rounded-xl border border-slate-200/80 bg-slate-50/80"
+                v-if="hasSessionInterruption"
+                class="rounded-2xl bg-red-50/65 p-4"
               >
-                <div class="flex items-center justify-between gap-2 px-3 py-2">
+                <div class="flex items-start gap-3">
+                  <div class="flex size-9 shrink-0 items-center justify-center rounded-xl bg-red-100/90 text-red-600">
+                    <UIcon
+                      name="i-lucide-triangle-alert"
+                      class="size-4.5"
+                    />
+                  </div>
+                  <div class="min-w-0 flex-1">
+                    <h4 class="text-sm font-bold text-slate-900">
+                      {{
+                        voice.voiceErrorKind.value === 'not_configured'
+                          ? 'Trợ lý AI chưa được cấu hình'
+                          : voice.canResumeSession.value
+                            ? 'Phiên thoại bị ngắt hoặc hết thời lượng 3 phút'
+                            : 'Không kết nối được trợ lý AI'
+                      }}
+                    </h4>
+                    <p class="mt-1 text-xs leading-relaxed text-slate-600">
+                      {{
+                        voice.voiceError.value
+                          || 'Mỗi phiên hỗ trợ tối đa 3 phút hoặc kết nối vừa bị gián đoạn. Toàn bộ lộ trình và thông tin liên hệ bạn đã nói vẫn được giữ nguyên.'
+                      }}
+                    </p>
+                  </div>
+                </div>
+
+                <div class="mt-3.5 flex flex-col gap-2 sm:flex-row">
                   <button
                     type="button"
-                    class="flex min-w-0 cursor-pointer items-center gap-1.5 text-[11px] font-bold text-slate-600"
-                    @click="showConversation = !showConversation"
+                    class="inline-flex h-10 flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#ea580c] px-4 text-xs font-bold text-white transition-colors hover:bg-[#c2410c]"
+                    @click="voice.canResumeSession.value ? resumeVoiceSession() : startVoiceFromManual()"
                   >
                     <UIcon
-                      name="i-lucide-messages-square"
-                      class="size-3.5 shrink-0 text-primary"
+                      name="i-lucide-mic"
+                      class="size-4"
                     />
-                    <span class="truncate">Hội thoại với Trip</span>
-                    <UIcon
-                      :name="showConversation ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
-                      class="size-3 shrink-0 text-slate-400"
-                    />
+                    <span>{{ voice.canResumeSession.value ? 'Tiếp tục phiên' : 'Thử kết nối lại' }}</span>
                   </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-10 flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-white px-4 text-xs font-semibold text-slate-700 shadow-xs ring-1 ring-slate-200/80 transition-colors hover:bg-slate-50"
+                    @click="useManualEntry"
+                  >
+                    <UIcon
+                      name="i-lucide-keyboard"
+                      class="size-4 text-slate-500"
+                    />
+                    <span>Nhập thông tin bằng tay</span>
+                  </button>
+                </div>
+              </div>
 
-                  <UButton
-                    icon="i-lucide-volume-2"
-                    color="primary"
-                    variant="ghost"
-                    size="xs"
-                    label="Nghe lại"
-                    :disabled="!voice.assistantTranscript.value"
-                    class="shrink-0 cursor-pointer text-[11px] disabled:cursor-not-allowed disabled:opacity-40"
-                    @click="replayAssistant"
-                  />
+              <!-- STATE 2b: KHỐI CHUYỂN CSKH (TUYẾN VƯỢT PHẠM VI) -->
+              <div
+                v-if="activeCskhHandoff"
+                class="rounded-2xl bg-amber-50/60 p-4"
+              >
+                <div class="flex items-start gap-3">
+                  <div class="flex size-9 shrink-0 items-center justify-center rounded-xl bg-amber-100/90 text-amber-700">
+                    <UIcon
+                      name="i-lucide-headset"
+                      class="size-4.5"
+                    />
+                  </div>
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <h4 class="text-sm font-bold text-slate-900">
+                        Tuyến vượt phạm vi báo giá tự động
+                      </h4>
+                      <span class="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                        Chuyển CSKH
+                      </span>
+                    </div>
+                    <p class="mt-1 text-xs leading-relaxed text-slate-600">
+                      {{ activeCskhHandoff.reason }}
+                    </p>
+                  </div>
+                </div>
+
+                <div class="mt-3 space-y-1.5 rounded-xl bg-white/90 p-3 text-xs">
+                  <div class="flex items-start justify-between gap-3">
+                    <span class="shrink-0 text-slate-500">Yêu cầu đã ghi nhận:</span>
+                    <span class="text-right font-semibold text-slate-900">
+                      {{
+                        activeCskhHandoff.summary
+                          || [sync.bookingForm.pickupArea, sync.bookingForm.dropoffArea].filter(Boolean).join(' ➔ ')
+                          || 'Chuyến đi theo yêu cầu'
+                      }}
+                    </span>
+                  </div>
+                  <div
+                    v-if="sync.bookingForm.car || sync.bookingForm.passengers"
+                    class="flex items-start justify-between gap-3"
+                  >
+                    <span class="shrink-0 text-slate-500">Dòng xe / Hành khách:</span>
+                    <span class="text-right font-semibold text-slate-900">
+                      {{ [sync.bookingForm.car, sync.bookingForm.passengers].filter(Boolean).join(' · ') }}
+                    </span>
+                  </div>
                 </div>
 
                 <div
-                  v-if="showConversation"
-                  class="max-h-36 space-y-2 overflow-y-auto border-t border-slate-200/70 p-2.5"
+                  v-if="cskhSubmitted"
+                  class="mt-3 rounded-xl bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-700"
                 >
-                  <!-- Phản hồi của Trợ lý Trip -->
-                  <div
-                    v-if="voice.assistantTranscript.value"
-                    class="flex items-start gap-2"
+                  Đã ghi nhận yêu cầu chuyển CSKH. Chuyên viên Happy Trip sẽ liên hệ tư vấn sớm nhất.
+                </div>
+
+                <div class="mt-3.5 flex flex-col gap-2 sm:flex-row">
+                  <button
+                    type="button"
+                    class="inline-flex h-10 flex-[1.5] cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#ea580c] px-4 text-xs font-bold text-white transition-colors hover:bg-[#c2410c]"
+                    @click="submitCskhHandoff"
                   >
-                    <div class="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10 text-xs font-bold text-primary">
-                      <UIcon
-                        name="i-lucide-bot"
-                        class="size-3.5"
-                      />
-                    </div>
-                    <div class="flex-1 rounded-2xl rounded-tl-none border border-slate-200 bg-white p-2.5 text-xs leading-relaxed text-slate-800 shadow-xs">
-                      <span class="mb-1 block text-[11px] font-bold text-primary">Trợ lý Trip</span>
-                      <p>{{ voice.assistantTranscript.value }}</p>
+                    <UIcon
+                      name="i-lucide-headset"
+                      class="size-4"
+                    />
+                    <span>{{ cskhSubmitted ? 'Đã gửi yêu cầu CSKH' : 'Gửi yêu cầu CSKH' }}</span>
+                  </button>
+                  <a
+                    href="tel:19006363"
+                    class="inline-flex h-10 flex-1 items-center justify-center gap-2 rounded-xl bg-white px-4 text-xs font-semibold text-slate-700 shadow-xs ring-1 ring-slate-200/80 transition-colors hover:bg-slate-50"
+                  >
+                    <UIcon
+                      name="i-lucide-phone"
+                      class="size-4 text-slate-500"
+                    />
+                    <span>Gọi 1900 6363</span>
+                  </a>
+                </div>
+              </div>
+
+              <!-- STATE 1: KHỐI HỘI THOẠI TRỰC TIẾP -->
+              <div
+                v-if="!isManualEntry || voice.assistantTranscript.value || voice.userTranscript.value"
+                class="rounded-2xl bg-slate-50/80 p-3.5"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex min-w-0 items-center gap-2">
+                    <span class="size-2 shrink-0 rounded-full bg-[#ea580c]" />
+                    <span class="truncate text-xs font-semibold text-slate-700">
+                      Hội thoại trực tiếp với Trợ lý Trip
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    :disabled="!voice.assistantTranscript.value"
+                    class="inline-flex shrink-0 cursor-pointer items-center gap-1 text-xs font-semibold text-[#ea580c] transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-40"
+                    @click="replayAssistant"
+                  >
+                    <UIcon
+                      name="i-lucide-volume-2"
+                      class="size-3.5"
+                    />
+                    <span>Nghe lại</span>
+                  </button>
+                </div>
+
+                <div class="mt-2.5 space-y-2">
+                  <!-- Lời khách (bên phải) -->
+                  <div
+                    v-if="voice.userTranscript.value"
+                    class="flex justify-end"
+                  >
+                    <div class="max-w-[88%] rounded-2xl bg-[#fff7ed] px-3.5 py-2.5 text-xs leading-relaxed text-slate-900">
+                      <span class="mb-0.5 block text-[11px] font-bold text-[#ea580c]">Bạn nói</span>
+                      <p>"{{ voice.userTranscript.value }}"</p>
                     </div>
                   </div>
 
-                  <!-- Lời khách nói -->
+                  <!-- Phản hồi Trợ lý Trip (bên trái) -->
                   <div
-                    v-if="voice.userTranscript.value"
-                    class="flex flex-row-reverse items-start gap-2"
+                    v-if="voice.assistantTranscript.value"
+                    class="flex justify-start"
                   >
-                    <div class="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-slate-200 text-xs font-bold text-slate-700">
-                      <UIcon
-                        name="i-lucide-user"
-                        class="size-3.5"
-                      />
-                    </div>
-                    <div class="max-w-[85%] rounded-2xl rounded-tr-none border border-primary/20 bg-primary/10 p-2.5 text-right text-xs leading-relaxed text-slate-900 shadow-xs">
-                      <span class="mb-0.5 block text-[11px] font-bold text-slate-700">Lời của bạn</span>
-                      <p>{{ voice.userTranscript.value }}</p>
+                    <div class="max-w-[92%] rounded-2xl bg-white px-3.5 py-2.5 text-xs leading-relaxed text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+                      <span class="mb-0.5 block text-[11px] font-bold text-emerald-600">Trợ lý Trip</span>
+                      <p>"{{ voice.assistantTranscript.value }}"</p>
                     </div>
                   </div>
 
                   <!-- Placeholder khi chưa có lời thoại -->
                   <div
                     v-if="!voice.assistantTranscript.value && !voice.userTranscript.value"
-                    class="space-y-1 py-2 text-center text-slate-400"
+                    class="rounded-xl bg-white/80 px-3 py-2.5 text-center text-xs text-slate-500 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
                   >
-                    <UIcon
-                      name="i-lucide-mic"
-                      class="mx-auto size-5 animate-pulse text-primary"
-                    />
-                    <p class="text-xs">
+                    <p class="font-medium text-slate-700">
                       Đang lắng nghe... Bạn hãy nói lộ trình muốn đi.
                     </p>
-                    <p class="text-[11px] text-slate-500">
+                    <p class="mt-0.5 text-[11px] text-slate-400">
                       Ví dụ: "Đón tôi ở Phường Bàn Cờ đi Vũng Tàu sáng mai 7 giờ, xe 5 chỗ"
                     </p>
                   </div>
                 </div>
               </div>
 
-              <!-- Điểm đón -->
-              <div>
-                <div class="mb-2 flex items-center gap-2">
-                  <div class="rounded-lg bg-primary/10 p-1.5">
-                    <div class="size-2.5 rounded-full bg-primary" />
-                  </div>
-                  <span class="text-xs font-bold uppercase tracking-widest text-slate-500">Điểm đón</span>
-                </div>
-                <ElementAddress
-                  :city="sync.bookingForm.pickupArea"
-                  :province="sync.bookingForm.pickupWard"
-                  :address="sync.bookingForm.pickupDetail"
-                  name-prefix="departure"
-                  icon="i-lucide-locate-fixed"
-                  label="Điểm đón"
-                  placeholder="Bạn đang ở đâu?"
-                  :exclude-district="sync.bookingForm.dropoffWard"
-                  @update:city="(value) => sync.updateField('pickupArea', value)"
-                  @update:province="(value) => sync.updateField('pickupWard', value)"
-                  @update:address="(value) => sync.updateField('pickupDetail', value)"
-                />
-              </div>
-
-              <!-- Điểm đến -->
-              <div>
-                <div class="mb-2 flex items-center gap-2">
-                  <div class="rounded-lg bg-blue-500/10 p-1.5">
-                    <div class="size-2.5 rounded-full bg-blue-500" />
-                  </div>
-                  <span class="text-xs font-bold uppercase tracking-widest text-slate-500">Điểm đến</span>
-                </div>
-                <ElementAddress
-                  :city="sync.bookingForm.dropoffArea"
-                  :province="sync.bookingForm.dropoffWard"
-                  :address="sync.bookingForm.dropoffDetail"
-                  name-prefix="destination"
-                  icon="i-lucide-map-pin"
-                  label="Điểm đến"
-                  placeholder="Điểm đến của bạn?"
-                  :exclude-district="sync.bookingForm.pickupWard"
-                  @update:city="(value) => sync.updateField('dropoffArea', value)"
-                  @update:province="(value) => sync.updateField('dropoffWard', value)"
-                  @update:address="(value) => sync.updateField('dropoffDetail', value)"
-                />
-              </div>
-
-              <!-- Thời gian khởi hành -->
-              <div>
-                <span class="text-xs font-bold uppercase tracking-widest text-slate-500">Thời gian khởi hành</span>
-
-                <div class="mt-2 flex items-center gap-2">
-                  <UPopover>
-                    <UButton
-                      color="neutral"
-                      variant="outline"
-                      icon="i-lucide-calendar"
-                      :ui="{ leadingIcon: 'text-primary', label: 'truncate' }"
-                      class="min-w-0 flex-1 justify-start text-left text-sm font-medium"
+              <!-- ĐIỂM ĐÓN & ĐIỂM ĐẾN (2 CỘT DESKTOP, 1 CỘT MOBILE) -->
+              <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <!-- Điểm đón -->
+                <div
+                  class="voice-address-card rounded-2xl bg-slate-50/75 p-3.5"
+                  :class="{ 'is-missing-detail': !pickupStatus.ok && sync.bookingForm.pickupArea && sync.bookingForm.pickupWard }"
+                >
+                  <div class="mb-2.5 flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-2">
+                      <span class="size-2.5 rounded-full bg-[#ea580c]" />
+                      <span class="text-[13px] font-bold text-slate-800">Điểm đón</span>
+                    </div>
+                    <span
+                      v-if="pickupStatus.ok"
+                      class="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600"
                     >
-                      {{ departureDateLabel }}
-                    </UButton>
-
-                    <template #content>
-                      <UCalendar
-                        v-model="departureCalendarDate"
-                        :min-value="minCalendarDate"
-                        size="sm"
-                        class="p-3"
+                      <UIcon
+                        name="i-lucide-check-circle-2"
+                        class="size-3.5"
                       />
-                    </template>
-                  </UPopover>
+                      {{ pickupStatus.label }}
+                    </span>
+                    <span
+                      v-else
+                      class="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700 ring-1 ring-amber-400/40"
+                    >
+                      <UIcon
+                        name="i-lucide-alert-circle"
+                        class="size-3"
+                      />
+                      {{ pickupStatus.label }}
+                    </span>
+                  </div>
 
-                  <UInputTime
-                    v-model="departureTimeValue"
-                    variant="outline"
-                    color="neutral"
-                    icon="i-lucide-alarm-clock"
-                    :ui="{ leadingIcon: 'text-primary', base: 'h-9 w-[104px] justify-center text-sm font-medium' }"
-                    class="shrink-0"
+                  <ElementAddress
+                    :city="sync.bookingForm.pickupArea"
+                    :province="sync.bookingForm.pickupWard"
+                    :address="sync.bookingForm.pickupDetail"
+                    name-prefix="departure"
+                    icon="i-lucide-locate-fixed"
+                    label="Điểm đón"
+                    placeholder="Bạn đang ở đâu?"
+                    :exclude-district="sync.bookingForm.dropoffWard"
+                    @update:city="(value) => sync.updateField('pickupArea', value)"
+                    @update:province="(value) => sync.updateField('pickupWard', value)"
+                    @update:address="(value) => sync.updateField('pickupDetail', value)"
                   />
                 </div>
 
-                <p class="mt-1.5 text-xs leading-relaxed text-slate-500">
-                  Nếu đặt xe hôm nay vui lòng đặt trước 30 phút để tài xế có thời gian chuẩn bị và di chuyển đến điểm đón.
+                <!-- Điểm đến -->
+                <div
+                  class="voice-address-card rounded-2xl bg-slate-50/75 p-3.5"
+                  :class="{ 'is-missing-detail': !dropoffStatus.ok && sync.bookingForm.dropoffArea && sync.bookingForm.dropoffWard }"
+                >
+                  <div class="mb-2.5 flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-2">
+                      <span class="size-2.5 rounded-full bg-blue-500" />
+                      <span class="text-[13px] font-bold text-slate-800">Điểm đến</span>
+                    </div>
+                    <span
+                      v-if="dropoffStatus.ok"
+                      class="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600"
+                    >
+                      <UIcon
+                        name="i-lucide-check-circle-2"
+                        class="size-3.5"
+                      />
+                      {{ dropoffStatus.label }}
+                    </span>
+                    <span
+                      v-else
+                      class="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700 ring-1 ring-amber-400/40"
+                    >
+                      <UIcon
+                        name="i-lucide-alert-circle"
+                        class="size-3"
+                      />
+                      {{ dropoffStatus.label }}
+                    </span>
+                  </div>
+
+                  <ElementAddress
+                    :city="sync.bookingForm.dropoffArea"
+                    :province="sync.bookingForm.dropoffWard"
+                    :address="sync.bookingForm.dropoffDetail"
+                    name-prefix="destination"
+                    icon="i-lucide-map-pin"
+                    label="Điểm đến"
+                    placeholder="Điểm đến của bạn?"
+                    :exclude-district="sync.bookingForm.pickupWard"
+                    @update:city="(value) => sync.updateField('dropoffArea', value)"
+                    @update:province="(value) => sync.updateField('dropoffWard', value)"
+                    @update:address="(value) => sync.updateField('dropoffDetail', value)"
+                  />
+                </div>
+              </div>
+
+              <!-- NGÀY & GIỜ + LOẠI XE & HÀNH KHÁCH -->
+              <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <!-- Ngày & Giờ khởi hành -->
+                <div>
+                  <span class="text-xs font-semibold text-slate-600">Ngày & Giờ khởi hành</span>
+                  <div class="mt-1.5 flex items-center gap-2">
+                    <UPopover>
+                      <UButton
+                        color="neutral"
+                        variant="ghost"
+                        icon="i-lucide-calendar"
+                        :ui="{ leadingIcon: 'text-slate-500', label: 'truncate' }"
+                        class="h-10 min-w-0 flex-1 justify-start rounded-xl bg-slate-50/85 px-3 text-left text-xs font-medium text-slate-900 hover:bg-slate-100"
+                      >
+                        {{ departureDateLabel }}
+                      </UButton>
+
+                      <template #content>
+                        <UCalendar
+                          v-model="departureCalendarDate"
+                          :min-value="minCalendarDate"
+                          size="sm"
+                          class="p-3"
+                        />
+                      </template>
+                    </UPopover>
+
+                    <UInputTime
+                      v-model="departureTimeValue"
+                      variant="none"
+                      color="neutral"
+                      icon="i-lucide-clock"
+                      :ui="{ leadingIcon: 'text-slate-500', base: 'h-10 w-[100px] justify-center rounded-xl bg-slate-50/85 text-xs font-semibold font-mono tabular-nums text-slate-900' }"
+                      class="shrink-0"
+                    />
+                  </div>
+                </div>
+
+                <!-- Loại xe & Hành khách -->
+                <div>
+                  <span class="text-xs font-semibold text-slate-600">Loại xe & Hành khách</span>
+                  <div class="mt-1.5 flex items-center gap-2">
+                    <button
+                      v-for="option in carOptions"
+                      :key="option.value"
+                      type="button"
+                      class="inline-flex h-10 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold transition-colors"
+                      :class="sync.bookingForm.car === option.value
+                        ? 'bg-[#fff7ed] text-[#ea580c] ring-1 ring-[#ea580c]/45'
+                        : 'bg-slate-50/85 text-slate-700 hover:bg-slate-100'"
+                      @click="sync.updateField('car', option.value)"
+                    >
+                      <UIcon
+                        :name="option.icon"
+                        class="size-3.5 shrink-0"
+                      />
+                      <span>{{ option.label }}</span>
+                    </button>
+
+                    <div class="relative w-[104px] shrink-0">
+                      <UIcon
+                        name="i-lucide-users"
+                        class="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-400"
+                      />
+                      <input
+                        :value="sync.bookingForm.passengers"
+                        type="text"
+                        placeholder="Số khách"
+                        aria-label="Số hành khách"
+                        class="h-10 w-full rounded-xl bg-slate-50/85 pl-8 pr-2.5 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-1 focus:ring-[#ea580c]/50"
+                        @input="handleFieldInput('passengers', $event)"
+                      >
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- THÔNG TIN LIÊN HỆ (HỌ TÊN & SỐ ĐT) -->
+              <div>
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs font-semibold text-slate-600">Thông tin liên hệ</span>
+                  <span
+                    v-if="contactRecorded"
+                    class="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600"
+                  >
+                    <UIcon
+                      name="i-lucide-check-circle-2"
+                      class="size-3.5"
+                    />
+                    Đã ghi nhận
+                  </span>
+                  <span
+                    v-else
+                    class="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-600"
+                  >
+                    Thiếu SĐT liên hệ
+                  </span>
+                </div>
+
+                <div class="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div class="flex h-10 items-center gap-2 rounded-xl bg-slate-50/85 px-3">
+                    <span class="shrink-0 text-[11px] font-medium text-slate-400">Họ tên</span>
+                    <input
+                      :value="sync.bookingForm.customer_name"
+                      type="text"
+                      placeholder="Nhập họ tên"
+                      aria-label="Họ và tên"
+                      class="min-w-0 flex-1 bg-transparent text-right text-xs font-semibold text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                      @input="handleFieldInput('customer_name', $event)"
+                    >
+                  </div>
+                  <div
+                    class="flex h-10 items-center gap-2 rounded-xl px-3"
+                    :class="contactRecorded
+                      ? 'bg-slate-50/85'
+                      : 'bg-amber-50/70 ring-1 ring-amber-400/50'"
+                  >
+                    <span class="shrink-0 text-[11px] font-medium text-slate-400">Số ĐT</span>
+                    <input
+                      :value="sync.bookingForm.customer_phone"
+                      type="tel"
+                      placeholder="0901 234 567"
+                      aria-label="Số điện thoại"
+                      class="min-w-0 flex-1 bg-transparent text-right font-mono text-xs font-semibold tabular-nums text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                      @input="handleFieldInput('customer_phone', $event)"
+                    >
+                  </div>
+                </div>
+              </div>
+
+              <!-- GHI CHÚ CHO TÀI XẾ -->
+              <div>
+                <span class="text-xs font-semibold text-slate-600">Ghi chú cho tài xế</span>
+                <textarea
+                  :value="sync.bookingForm.notes"
+                  rows="2"
+                  maxlength="500"
+                  placeholder="Ví dụ: có người già, trẻ em, hành lý nhiều, đón đúng giờ..."
+                  class="mt-1.5 w-full resize-none rounded-xl bg-slate-50/85 px-3 py-2.5 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-1 focus:ring-[#ea580c]/50"
+                  @input="handleFieldInput('notes', $event)"
+                />
+              </div>
+
+              <!-- CẢNH BÁO SỨC CHỨA / LỖI FORM -->
+              <div
+                v-if="sync.capacityWarning.value"
+                class="rounded-xl bg-amber-50/80 px-3 py-2 text-xs text-amber-800"
+              >
+                {{ sync.capacityWarning.value }}
+              </div>
+
+              <div
+                v-if="formError"
+                class="rounded-xl bg-red-50 px-3 py-2 text-xs font-medium text-red-700"
+              >
+                {{ formError }}
+              </div>
+
+              <!-- DESKTOP: THẺ BÁO GIÁ TRỌN GÓI + CTA -->
+              <div class="hidden items-center justify-between gap-4 rounded-2xl bg-[#fff7ed]/85 px-4 py-3.5 md:flex">
+                <div class="min-w-0">
+                  <p class="text-xs font-medium text-slate-600">
+                    Báo giá trọn gói · Bao cao tốc · Không cọc
+                  </p>
+                  <p class="mt-0.5 font-mono text-2xl font-extrabold tabular-nums text-[#ea580c]">
+                    {{ sync.formattedPrice.value }}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  :disabled="sync.isCalculating.value"
+                  class="inline-flex h-11 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#ea580c] px-6 text-sm font-bold text-white shadow-xs transition-colors hover:bg-[#c2410c] disabled:cursor-not-allowed disabled:opacity-60"
+                  @click="handlePrimaryAction"
+                >
+                  <UIcon
+                    v-if="sync.isCalculating.value"
+                    name="i-lucide-loader-2"
+                    class="size-4 animate-spin"
+                  />
+                  <span>{{ primaryActionLabel }}</span>
+                  <UIcon
+                    v-if="!sync.isCalculating.value"
+                    name="i-lucide-arrow-right"
+                    class="size-4"
+                  />
+                </button>
+              </div>
+            </div>
+
+            <!-- MOBILE: THANH DÍNH ĐÁY THAO TÁC MỘT TAY -->
+            <div class="sticky bottom-0 z-20 flex items-center justify-between gap-3 border-t border-slate-100 bg-white/95 px-4 py-3 shadow-[0_-6px_20px_rgba(15,23,42,0.06)] backdrop-blur-md md:hidden">
+              <div class="min-w-0">
+                <p class="truncate text-[11px] font-medium text-slate-500">
+                  Trọn gói · Bao cao tốc
+                </p>
+                <p class="font-mono text-xl font-extrabold tabular-nums text-[#ea580c]">
+                  {{ sync.formattedPrice.value }}
                 </p>
               </div>
 
-              <!-- Loại xe -->
-              <div>
-                <span class="text-xs font-bold uppercase tracking-widest text-slate-500">Loại xe</span>
-                <div class="mt-2 grid grid-cols-2 gap-2">
-                  <button
-                    v-for="option in carOptions"
-                    :key="option.value"
-                    type="button"
-                    class="rounded-xl border p-2.5 text-left transition-colors"
-                    :class="sync.bookingForm.car === option.value
-                      ? 'border-primary bg-primary/5 ring-1 ring-primary/30'
-                      : 'border-slate-200 bg-white hover:border-primary/40'"
-                    @click="sync.updateField('car', option.value)"
-                  >
-                    <span class="flex items-center gap-1.5">
-                      <UIcon
-                        :name="option.icon"
-                        class="size-4 shrink-0"
-                        :class="sync.bookingForm.car === option.value ? 'text-primary' : 'text-slate-400'"
-                      />
-                      <span class="text-sm font-bold text-slate-800">{{ option.label }}</span>
-                    </span>
-                    <span class="mt-0.5 block text-[11px] text-slate-500">{{ option.hint }}</span>
-                  </button>
-                </div>
-              </div>
-
-              <!-- Ghi chú -->
-              <UFormField
-                name="note"
-                size="sm"
-                :ui="{ error: 'text-xs text-left' }"
-              >
-                <template #label>
-                  <span class="text-xs font-bold uppercase tracking-widest text-slate-500">Ghi chú</span>
-                </template>
-                <UTextarea
-                  v-model="sync.bookingForm.notes"
-                  placeholder="Ví dụ: có người già, trẻ em, thú cưng, cần xe xăng/xe điện..."
-                  :rows="3"
-                  :maxrows="6"
-                  autoresize
-                  :maxlength="500"
-                  class="w-full"
-                  :ui="{ base: 'text-sm' }"
-                  @input="handleFieldInput('notes', $event)"
-                />
-              </UFormField>
-
-              <UAlert
-                v-if="formError"
-                color="error"
-                variant="soft"
-                :description="formError"
-                icon="i-lucide-alert-circle"
-                class="text-xs"
-              />
-
-              <!-- CTA -->
-              <UButton
-                color="primary"
-                block
-                size="xl"
-                :loading="sync.isCalculating.value"
+              <button
+                type="button"
                 :disabled="sync.isCalculating.value"
-                class="h-12 cursor-pointer text-sm font-black uppercase tracking-wide shadow-lg shadow-primary/20 sm:text-base"
+                class="inline-flex min-h-11 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[#ea580c] px-5 text-sm font-bold text-white transition-colors hover:bg-[#c2410c] disabled:cursor-not-allowed disabled:opacity-60"
                 @click="handlePrimaryAction"
               >
-                <span class="flex w-full items-center justify-center gap-2">
-                  <UIcon
-                    name="i-lucide-rocket"
-                    class="size-5 shrink-0"
-                  />
-                  {{ primaryButtonLabel }}
-                </span>
-              </UButton>
-
-              <!-- Điều khoản -->
-              <div class="text-center text-xs leading-relaxed text-slate-500">
-                Bằng việc đặt chuyến, chúng tôi hiểu rằng bạn đồng ý với
-                <SharedPolicy>
-                  <span class="inline cursor-pointer font-semibold uppercase text-primary">
-                    Điều khoản và lưu ý khi đặt xe
-                  </span>
-                </SharedPolicy>
-                của Happy Trip.
-              </div>
-
-              <!-- Lưu ý cuối form -->
-              <ol class="list-decimal space-y-1 border-t border-slate-200 pl-4 pt-3 text-left text-xs leading-relaxed text-slate-600">
-                <li>Giá xe riêng, đã bao gồm phí và đi cao tốc, không phát sinh</li>
-                <li>Đón trả tận nơi theo yêu cầu, <b>không cần cọc</b></li>
-                <li>Kết thúc chuyến xe thanh toán cho tài xế, xe bao mới sạch</li>
-              </ol>
+                <UIcon
+                  v-if="sync.isCalculating.value"
+                  name="i-lucide-loader-2"
+                  class="size-4 animate-spin"
+                />
+                <span>{{ hasPrice ? 'Đặt chuyến' : primaryActionLabel }}</span>
+                <UIcon
+                  v-if="!sync.isCalculating.value"
+                  name="i-lucide-arrow-right"
+                  class="size-4"
+                />
+              </button>
             </div>
           </div>
 
           <!-- ========================================== -->
-          <!-- BƯỚC 4: NHẬP SĐT XÁC NHẬN ĐẶT ĐƠN          -->
-          <!-- ========================================== -->
-          <div
-            v-else-if="showOrderConfirmStep && !orderSuccessData"
-            class="space-y-3.5 px-4 pb-5 pt-10 sm:px-6 sm:pb-6 sm:pt-8"
-          >
-            <div class="space-y-0.5 pr-8">
-              <h3 class="text-base font-bold text-slate-900">
-                Xác nhận thông tin đặt chuyến
-              </h3>
-              <p class="text-xs text-slate-500">
-                Nhập số điện thoại để nhận thông tin tài xế và mã chuyến xe.
-              </p>
-            </div>
-
-            <UAlert
-              title="Thông tin xác nhận chuyến xe"
-              color="primary"
-              variant="subtle"
-              description="Vui lòng cung cấp số điện thoại chính xác để tài xế liên hệ đón và nhận mã xác nhận chuyến đi."
-            />
-
-            <div class="space-y-3">
-              <UFormField
-                label="Họ và tên người đi"
-                required
-                size="md"
-              >
-                <UInput
-                  v-model="customerName"
-                  placeholder="Nguyễn Văn A"
-                  leading-icon="i-lucide-user"
-                  class="w-full"
-                  size="md"
-                />
-              </UFormField>
-
-              <UFormField
-                label="Số điện thoại đón xe"
-                required
-                size="md"
-                description="Ưu tiên số có đăng ký Zalo"
-              >
-                <UInput
-                  v-model="customerPhone"
-                  placeholder="0901 234 567"
-                  type="tel"
-                  leading-icon="i-lucide-phone"
-                  class="w-full"
-                  size="md"
-                />
-              </UFormField>
-
-              <!-- Tóm tắt chuyến -->
-              <div class="space-y-1 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
-                <div class="flex justify-between gap-3">
-                  <span>Lộ trình:</span>
-                  <strong class="text-right text-slate-900">{{ sync.bookingForm.pickupWard || sync.bookingForm.pickupArea }} ➔ {{ sync.bookingForm.dropoffArea }}</strong>
-                </div>
-                <div class="flex justify-between">
-                  <span>Khởi hành:</span>
-                  <span class="text-slate-900">{{ sync.bookingForm.time }} • {{ departureDateLabel }}</span>
-                </div>
-                <div class="flex justify-between">
-                  <span>Dòng xe:</span>
-                  <span class="text-slate-900">{{ sync.bookingForm.car || '5 chỗ' }}</span>
-                </div>
-                <div class="flex justify-between">
-                  <span>Giá cước:</span>
-                  <strong class="font-mono text-sm text-primary">{{ sync.formattedPrice.value }}</strong>
-                </div>
-              </div>
-
-              <UAlert
-                v-if="orderSubmitError"
-                color="error"
-                variant="soft"
-                :description="orderSubmitError"
-                icon="i-lucide-alert-circle"
-              />
-
-              <div class="flex items-center gap-2.5 pt-1">
-                <UButton
-                  color="neutral"
-                  variant="outline"
-                  size="lg"
-                  label="Quay lại"
-                  class="flex-1 cursor-pointer"
-                  @click="showOrderConfirmStep = false"
-                />
-                <UButton
-                  color="primary"
-                  size="lg"
-                  label="Gửi mã OTP"
-                  icon="i-lucide-send"
-                  :loading="isSubmittingOrder"
-                  class="flex-1 cursor-pointer font-bold shadow-xs"
-                  @click="handleConfirmOrder"
-                />
-              </div>
-            </div>
-          </div>
-
-          <!-- ========================================== -->
-          <!-- BƯỚC 5: NHẬP MÃ OTP XÁC THỰC                 -->
+          <!-- STATE 3a: XÁC NHẬN SĐT & NHẬP MÃ OTP       -->
           <!-- ========================================== -->
           <div
             v-else-if="showOtpStep && !orderSuccessData"
-            class="space-y-3.5 px-4 pb-5 pt-10 sm:px-6 sm:pb-6 sm:pt-8"
+            class="space-y-4 px-4 py-4 sm:px-6 sm:py-5"
           >
-            <div class="space-y-0.5 pr-8">
-              <h3 class="text-base font-bold text-slate-900">
-                Nhập mã OTP
-              </h3>
-              <p class="text-xs leading-relaxed text-slate-500">
-                Mã OTP đã được gửi về số điện thoại
-                <strong class="font-semibold text-slate-700">{{ customerPhone }}</strong>.
-                Vui lòng kiểm tra <strong class="font-semibold text-slate-700">Zalo</strong> hoặc
-                <strong class="font-semibold text-slate-700">tin nhắn SMS</strong> để lấy mã.
+            <!-- Họ tên & Số ĐT kế thừa sẵn từ State 1 -->
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label class="mb-1.5 block text-xs font-semibold text-slate-700">
+                  Họ và tên <span class="text-red-500">*</span>
+                </label>
+                <input
+                  v-model="customerName"
+                  type="text"
+                  placeholder="Nguyễn Văn A"
+                  class="h-11 w-full rounded-xl bg-slate-50/90 px-3.5 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-1 focus:ring-[#ea580c]"
+                >
+              </div>
+              <div>
+                <label class="mb-1.5 block text-xs font-semibold text-slate-700">
+                  Số điện thoại (Zalo/SMS) <span class="text-red-500">*</span>
+                </label>
+                <input
+                  v-model="customerPhone"
+                  type="tel"
+                  placeholder="0901 234 567"
+                  class="h-11 w-full rounded-xl bg-slate-50/90 px-3.5 font-mono text-sm font-semibold tabular-nums text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-1 focus:ring-[#ea580c]"
+                >
+              </div>
+            </div>
+
+            <!-- Khối nhập OTP 6 ô -->
+            <div class="rounded-2xl bg-slate-50/80 p-4 text-center sm:p-5">
+              <p class="text-xs leading-relaxed text-slate-600">
+                <template v-if="otpSent">
+                  Mã OTP 6 số đã được gửi tới
+                  <strong class="font-mono font-bold tabular-nums text-slate-900">{{ customerPhone }}</strong>
+                  qua Zalo / SMS.
+                </template>
+                <template v-else>
+                  Nhập số điện thoại và bấm <strong>Gửi mã OTP</strong> để xác thực chuyến xe.
+                </template>
               </p>
+
+              <div class="mt-3.5 flex justify-center">
+                <UPinInput
+                  v-model="otpValue"
+                  otp
+                  :length="6"
+                  size="xl"
+                  :ui="{
+                    base: 'size-11 sm:size-12 rounded-xl bg-white ring-1 ring-slate-200 font-mono text-lg font-bold text-slate-900 focus:ring-2 focus:ring-[#ea580c]'
+                  }"
+                />
+              </div>
+
+              <div class="mt-3 text-xs text-slate-500">
+                <template v-if="otpSent">
+                  Không nhận được mã?
+                  <button
+                    type="button"
+                    class="cursor-pointer font-semibold text-[#ea580c] disabled:cursor-not-allowed disabled:opacity-50"
+                    :disabled="resendCooldown > 0 || otpLoading || otpSending"
+                    @click="handleResendOtp"
+                  >
+                    {{ resendCooldown > 0 ? `Gửi lại (${resendCooldown}s)` : 'Gửi lại' }}
+                  </button>
+                </template>
+                <button
+                  v-else
+                  type="button"
+                  class="cursor-pointer font-semibold text-[#ea580c] hover:underline disabled:opacity-50"
+                  :disabled="otpSending"
+                  @click="sendOtpToPhone"
+                >
+                  {{ otpSending ? 'Đang gửi mã OTP...' : 'Gửi mã OTP ngay' }}
+                </button>
+              </div>
             </div>
 
-            <UAlert
-              icon="i-lucide-shield-check"
-              color="primary"
-              variant="subtle"
-              title="Xác thực chuyến xe"
-              description="Mã OTP giúp bảo vệ chuyến đi của bạn. Vui lòng không chia sẻ mã cho người khác."
-            />
-
-            <div class="flex justify-center py-1">
-              <UPinInput
-                v-model="otpValue"
-                otp
-                :length="6"
-                size="xl"
-              />
-            </div>
-
-            <UAlert
+            <div
               v-if="otpError"
-              color="error"
-              variant="soft"
-              :description="otpError"
-              icon="i-lucide-circle-x"
-            />
+              class="rounded-xl bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700"
+            >
+              {{ otpError }}
+            </div>
 
-            <p class="text-center text-xs text-slate-500">
-              Không nhận được mã?
+            <!-- Thẻ tóm tắt lộ trình & cước thật -->
+            <div class="space-y-2 rounded-2xl bg-slate-50/75 p-4 text-xs">
+              <div class="flex items-start justify-between gap-3">
+                <span class="text-slate-500">Lộ trình</span>
+                <strong class="text-right text-slate-900">
+                  {{ sync.bookingForm.pickupWard || sync.bookingForm.pickupArea }} ➔ {{ sync.bookingForm.dropoffWard || sync.bookingForm.dropoffArea }}
+                </strong>
+              </div>
+              <div class="flex items-start justify-between gap-3">
+                <span class="text-slate-500">Khởi hành</span>
+                <span class="text-right font-medium text-slate-900">
+                  {{ sync.bookingForm.time || '07:00' }} · {{ departureDateLabel }}
+                </span>
+              </div>
+              <div class="flex items-start justify-between gap-3">
+                <span class="text-slate-500">Loại xe</span>
+                <span class="text-right font-medium text-slate-900">
+                  Xe {{ sync.bookingForm.car || '5 chỗ' }}{{ sync.bookingForm.passengers ? ` · ${sync.bookingForm.passengers}` : '' }}
+                </span>
+              </div>
+              <div class="flex items-center justify-between gap-3 border-t border-slate-200/70 pt-2">
+                <span class="text-slate-500">Tổng cước</span>
+                <strong class="font-mono text-base font-extrabold tabular-nums text-[#ea580c]">
+                  {{ sync.formattedPrice.value }}
+                </strong>
+              </div>
+            </div>
+
+            <!-- 2 nút hành động -->
+            <div class="flex items-center gap-3 pt-1">
               <button
                 type="button"
-                class="font-semibold text-primary disabled:opacity-40"
-                :disabled="resendCooldown > 0 || otpLoading"
-                @click="handleResendOtp"
-              >
-                {{ resendCooldown > 0 ? `Gửi lại (${resendCooldown}s)` : 'Gửi lại' }}
-              </button>
-            </p>
-
-            <div class="flex items-center gap-2.5 pt-1">
-              <UButton
-                color="neutral"
-                variant="outline"
-                size="lg"
-                label="Quay lại"
-                icon="i-lucide-arrow-left"
-                class="flex-1 cursor-pointer"
                 :disabled="otpLoading"
-                @click="handleBackToContact"
-              />
-              <UButton
-                color="primary"
-                size="lg"
-                label="Xác nhận đặt xe"
-                icon="i-lucide-check-circle"
-                :loading="otpLoading"
-                :disabled="otpValue.length < 6"
-                class="flex-1 cursor-pointer font-bold shadow-xs"
+                class="inline-flex h-11 flex-1 cursor-pointer items-center justify-center rounded-xl bg-slate-100 px-4 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-200/75 disabled:opacity-50"
+                @click="handleBackToForm"
+              >
+                Quay lại
+              </button>
+              <button
+                type="button"
+                :disabled="otpLoading || otpSending || (otpSent && otpValue.length < 6)"
+                class="inline-flex h-11 flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#ea580c] px-4 text-sm font-bold text-white transition-colors hover:bg-[#c2410c] disabled:cursor-not-allowed disabled:opacity-60"
                 @click="handleVerifyOtp"
-              />
+              >
+                <UIcon
+                  v-if="otpLoading || otpSending"
+                  name="i-lucide-loader-2"
+                  class="size-4 animate-spin"
+                />
+                <span>{{ otpSent ? 'Xác nhận đặt xe' : 'Gửi mã OTP' }}</span>
+              </button>
             </div>
           </div>
 
           <!-- ========================================== -->
-          <!-- BƯỚC 6: THÔNG BÁO ĐẶT XE THÀNH CÔNG        -->
+          <!-- STATE 3b: ĐẶT XE THÀNH CÔNG                -->
           <!-- ========================================== -->
           <div
             v-else-if="orderSuccessData"
-            class="space-y-3.5 px-4 pb-6 pt-10 text-center sm:px-6 sm:pb-8"
+            class="space-y-4 px-4 py-6 text-center sm:px-6 sm:py-8"
           >
-            <div class="mx-auto flex size-14 items-center justify-center rounded-full border border-emerald-200 bg-emerald-50 text-emerald-500">
+            <div class="mx-auto flex size-14 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
               <UIcon
-                name="i-lucide-check-circle"
+                name="i-lucide-check-circle-2"
                 class="size-8"
               />
             </div>
 
-            <div class="space-y-0.5">
+            <div class="space-y-1">
               <h3 class="text-lg font-bold text-slate-900">
                 Đặt xe thành công!
               </h3>
-              <p class="mx-auto max-w-sm text-xs text-slate-500">
-                Hệ thống Happy Trip đã ghi nhận chuyến xe của bạn. Tài xế sẽ liên hệ xác nhận sớm nhất.
+              <p class="mx-auto max-w-sm text-xs leading-relaxed text-slate-500">
+                Hệ thống Happy Trip đã ghi nhận chuyến đi của bạn. Tài xế sẽ liên hệ xác nhận qua số điện thoại trong ít phút.
               </p>
             </div>
 
-            <div class="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50 p-3 text-left text-xs text-slate-600">
-              <div class="flex justify-between">
-                <span>Mã chuyến xe:</span>
-                <strong class="font-mono text-sm text-slate-900">{{ orderSuccessData.short_id || orderSuccessData.order_id }}</strong>
+            <div class="space-y-2 rounded-2xl bg-slate-50/80 p-4 text-left text-xs">
+              <div class="flex items-center justify-between gap-3">
+                <span class="text-slate-500">Mã chuyến xe</span>
+                <div class="flex items-center gap-1.5">
+                  <strong class="font-mono text-sm font-bold tabular-nums text-slate-900">
+                    {{ orderSuccessData.short_id || orderSuccessData.order_id }}
+                  </strong>
+                  <button
+                    type="button"
+                    class="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg bg-white text-slate-500 shadow-xs ring-1 ring-slate-200/80 hover:text-[#ea580c]"
+                    aria-label="Sao chép mã chuyến xe"
+                    @click="handleCopyOrderCode"
+                  >
+                    <UIcon
+                      :name="copiedOrderCode ? 'i-lucide-check' : 'i-lucide-copy'"
+                      class="size-3.5"
+                    />
+                  </button>
+                </div>
               </div>
-              <div class="flex justify-between gap-3">
-                <span>Lộ trình:</span>
-                <span class="text-right text-slate-800">{{ sync.bookingForm.pickupWard || sync.bookingForm.pickupArea }} ➔ {{ sync.bookingForm.dropoffArea }}</span>
+              <div class="flex items-start justify-between gap-3">
+                <span class="shrink-0 text-slate-500">Điểm đón</span>
+                <span class="text-right font-medium text-slate-800">
+                  {{ [sync.bookingForm.pickupDetail, sync.bookingForm.pickupWard, sync.bookingForm.pickupArea].filter(Boolean).join(', ') }}
+                </span>
               </div>
-              <div class="flex justify-between">
-                <span>Giá cước:</span>
-                <strong class="font-mono text-sm text-primary">{{ sync.formattedPrice.value }}</strong>
+              <div class="flex items-start justify-between gap-3">
+                <span class="shrink-0 text-slate-500">Điểm đến</span>
+                <span class="text-right font-medium text-slate-800">
+                  {{ [sync.bookingForm.dropoffDetail, sync.bookingForm.dropoffWard, sync.bookingForm.dropoffArea].filter(Boolean).join(', ') }}
+                </span>
+              </div>
+              <div class="flex items-start justify-between gap-3">
+                <span class="shrink-0 text-slate-500">Khởi hành</span>
+                <span class="text-right font-medium text-slate-800">
+                  {{ sync.bookingForm.time || '07:00' }} · {{ departureShortDate }} (Xe {{ sync.bookingForm.car || '5 chỗ' }})
+                </span>
+              </div>
+              <div class="flex items-center justify-between gap-3 border-t border-slate-200/70 pt-2">
+                <span class="text-slate-500">Cước trọn gói</span>
+                <strong class="font-mono text-base font-extrabold tabular-nums text-[#ea580c]">
+                  {{ sync.formattedPrice.value }}
+                </strong>
               </div>
             </div>
 
-            <UButton
-              color="primary"
-              size="lg"
-              block
-              label="Đóng"
-              class="cursor-pointer font-bold"
+            <button
+              type="button"
+              class="inline-flex h-11 w-full cursor-pointer items-center justify-center rounded-xl bg-[#ea580c] px-4 text-sm font-bold text-white transition-colors hover:bg-[#c2410c]"
               @click="handleClose"
-            />
+            >
+              Đóng
+            </button>
           </div>
         </div>
       </div>
     </template>
   </UModal>
 </template>
+
+<style scoped>
+.voice-address-card :deep(button),
+.voice-address-card :deep(input) {
+  background-color: #ffffff;
+  border-color: transparent;
+  border-radius: 0.75rem;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+
+.voice-address-card.is-missing-detail :deep(input) {
+  background-color: rgba(255, 251, 235, 0.7);
+  box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.5);
+}
+</style>

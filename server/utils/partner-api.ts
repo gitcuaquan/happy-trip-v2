@@ -8,7 +8,7 @@ export interface PartnerServiceItem {
   service_name?: string
   seats?: number
   price?: number
-  includes_transport?: Array<{ type: number; type_name: string }>
+  includes_transport?: Array<{ type: number, type_name: string }>
   is_show?: boolean
   image_url?: string
 }
@@ -42,16 +42,15 @@ export interface PartnerCalculatePayload {
 export interface PartnerCalculateResult {
   distance?: number
   duration?: number
-  price?: number
-  price_guest?: number
-  price_guest_after?: number
-  original_price?: number
-  discount_price?: number
-  service_id?: string
-  service_name?: string
-  car_type?: string
-  previews?: any[]
-  [key: string]: any
+  price: number
+  price_guest: number
+  price_guest_after: number
+  original_price: number
+  discount_price: number
+  service_id: string
+  service_name: string
+  car_type: string
+  previews: Array<Record<string, unknown>>
 }
 
 export interface PartnerCreateOrderPayload {
@@ -79,7 +78,7 @@ export interface PartnerCreateOrderResult {
   order_id?: string
   short_id?: string
   message?: string
-  data?: any
+  data?: unknown
 }
 
 export function getPartnerConfig() {
@@ -104,12 +103,12 @@ export function getPartnerConfig() {
 /**
  * Helper gọi HTTP an toàn tương thích cả trong Nitro ($fetch) và ngoài môi trường test độc lập
  */
-async function partnerFetch<T = any>(
+async function partnerFetch<T = unknown>(
   url: string,
-  opts: { method?: string; headers?: Record<string, string>; body?: any } = {}
+  opts: { method?: string, headers?: Record<string, string>, body?: unknown } = {}
 ): Promise<T> {
   if (typeof $fetch !== 'undefined') {
-    return await $fetch<T>(url, opts as any) as T
+    return await $fetch<T>(url, opts as Record<string, unknown>) as T
   }
 
   const res = await fetch(url, {
@@ -119,7 +118,7 @@ async function partnerFetch<T = any>(
   })
 
   const text = await res.text()
-  let data: any = text
+  let data: unknown = text
   try {
     data = JSON.parse(text)
   } catch {
@@ -127,9 +126,11 @@ async function partnerFetch<T = any>(
   }
 
   if (!res.ok) {
-    const error: any = new Error(data?.message || text || `Request failed with status ${res.status}`)
-    error.status = res.status
-    error.data = data
+    const errObj = typeof data === 'object' && data !== null ? (data as { message?: string }) : null
+    const error = Object.assign(
+      new Error(errObj?.message || text || `Request failed with status ${res.status}`),
+      { status: res.status, data }
+    )
     throw error
   }
 
@@ -142,137 +143,99 @@ async function partnerFetch<T = any>(
 export async function getPartnerServices(): Promise<PartnerServiceItem[]> {
   const { baseUrl, apiKey } = getPartnerConfig()
 
-  try {
-    const response = await partnerFetch<{ data?: PartnerServiceItem[]; success?: boolean } | PartnerServiceItem[]>(
-      `${baseUrl}/api/integration-partner/service`,
-      {
-        method: 'GET',
-        headers: {
-          'x-api-key': apiKey,
-          'Content-Type': 'application/json'
-        }
+  const response = await partnerFetch<{ data?: PartnerServiceItem[], success?: boolean } | PartnerServiceItem[]>(
+    `${baseUrl}/api/integration-partner/service`,
+    {
+      method: 'GET',
+      headers: {
+        'x-api-key': apiKey,
+        'Content-Type': 'application/json'
       }
-    )
-
-    const list = Array.isArray(response) ? response : (response?.data || [])
-    if (list.length > 0) {
-      return list.map((item) => {
-        let seats = 5
-        if (item.service_code?.includes('7') || item.name?.includes('7 chỗ')) {
-          seats = 7
-        }
-        return {
-          ...item,
-          seats,
-          description: item.description || (seats === 7 ? 'Tối đa 6 hành khách' : 'Tối đa 4 hành khách')
-        }
-      })
     }
-  } catch (error) {
-    console.warn('[PartnerAPI] GET /api/integration-partner/service failed:', (error as Error).message)
-  }
+  )
 
-  // Fallback danh sách dịch vụ xe chuẩn Happy Trip
-  return [
-    {
-      id: '66947d0917482239472b9807',
-      name: 'Bao chuyến 5 chỗ (1 chiều)',
-      service_code: 'SEAT_5_ONE_WAY',
-      description: 'Tối đa 4 hành khách',
-      seats: 5
-    },
-    {
-      id: '66947cea17482239472b88e8',
-      name: 'Bao chuyến 7 chỗ (1 chiều)',
-      service_code: 'SEAT_7_ONE_WAY',
-      description: 'Tối đa 6 hành khách',
-      seats: 7
+  const list = Array.isArray(response) ? response : (response?.data || [])
+  return list.map((item) => {
+    let seats = item.seats || 5
+    if (item.service_code?.includes('7') || item.name?.includes('7 chỗ')) {
+      seats = 7
     }
-  ]
+    return {
+      ...item,
+      seats,
+      description: item.description || (seats === 7 ? 'Tối đa 6 hành khách' : 'Tối đa 4 hành khách')
+    }
+  })
 }
 
 /**
- * 2. Lấy danh sách các tỉnh/thành phố: GET /api/integration-partner/city
+ * 2. Lấy danh sách các tỉnh/thành phố thật từ Partner: GET /api/integration-partner/city
  */
 export async function getPartnerCities(): Promise<PartnerCity[]> {
   const { baseUrl, apiKey } = getPartnerConfig()
 
-  try {
-    const response = await partnerFetch<{ data?: PartnerCity[]; success?: boolean } | PartnerCity[]>(
-      `${baseUrl}/api/integration-partner/city`,
-      {
-        method: 'GET',
-        headers: {
-          'x-api-key': apiKey,
-          'Content-Type': 'application/json'
-        }
+  const response = await partnerFetch<{ data?: PartnerCity[], success?: boolean } | PartnerCity[]>(
+    `${baseUrl}/api/integration-partner/city`,
+    {
+      method: 'GET',
+      headers: {
+        'x-api-key': apiKey,
+        'Content-Type': 'application/json'
       }
-    )
-
-    const list = Array.isArray(response) ? response : (response?.data || [])
-    if (list.length > 0) {
-      return list
     }
-  } catch (error) {
-    console.warn('[PartnerAPI] GET /api/integration-partner/city failed:', (error as Error).message)
-  }
+  )
 
-  // Fallback mặc định
-  return [
-    { id: '69d85c7e0d4befc8e55b1ead', name: 'TP Hồ Chí Minh' },
-    { id: '6789c242a67233093ddb723e', name: 'BRVT - Vũng Tàu' }
-  ]
+  return Array.isArray(response) ? response : (response?.data || [])
 }
 
 /**
- * 3. Lấy danh sách các phường/xã của 1 tỉnh: GET /api/integration-partner/city/:cityId/district
+ * 3. Lấy danh sách các phường/xã của 1 tỉnh từ Partner: GET /api/integration-partner/city/:cityId/district
  */
 export async function getPartnerDistricts(cityId: string): Promise<PartnerDistrict[]> {
   if (!cityId) return []
   const { baseUrl, apiKey } = getPartnerConfig()
 
-  try {
-    const response = await partnerFetch<{ data?: PartnerDistrict[]; districts?: PartnerDistrict[]; success?: boolean } | PartnerDistrict[]>(
-      `${baseUrl}/api/integration-partner/city/${cityId}/district`,
-      {
-        method: 'GET',
-        headers: {
-          'x-api-key': apiKey
-        }
+  const response = await partnerFetch<{ data?: Array<PartnerDistrict | string>, districts?: Array<PartnerDistrict | string>, success?: boolean } | Array<PartnerDistrict | string>>(
+    `${baseUrl}/api/integration-partner/city/${cityId}/district`,
+    {
+      method: 'GET',
+      headers: {
+        'x-api-key': apiKey
       }
-    )
-
-    const list = Array.isArray(response) ? response : (response?.data || response?.districts || [])
-    if (list.length > 0) {
-      return list.map(item => ({
-        name: typeof item === 'string' ? item : item.name,
-        status: typeof item === 'object' && 'status' in item ? item.status : true
-      }))
     }
-  } catch (error) {
-    console.warn(`[PartnerAPI] GET district for ${cityId} failed:`, (error as Error).message)
-  }
+  )
 
-  return []
+  const list = Array.isArray(response) ? response : (response?.data || response?.districts || [])
+  return list.map(item => ({
+    name: typeof item === 'string' ? item : item.name,
+    status: typeof item === 'object' && item !== null && 'status' in item ? item.status : true
+  }))
 }
 
 /**
- * 4. Tính cước và khoảng cách: POST /api/integration-partner/calculate (kết hợp preview-v2 để lấy distance)
+ * 4. Tính cước và khoảng cách thật từ Partner API (không fallback giá giả hay km giả).
  */
 export async function calculatePartnerOrder(payload: PartnerCalculatePayload): Promise<PartnerCalculateResult> {
   const { baseUrl, apiKey } = getPartnerConfig()
 
-  const depDistrict = payload.departure_district || payload.departure_dictrict || ''
-  const destDistrict = payload.destination_district || payload.destination_dictrict || ''
+  const depDistrict = (payload.departure_district || payload.departure_dictrict || '').trim()
+  const destDistrict = (payload.destination_district || payload.destination_dictrict || '').trim()
   const serviceId = payload.id_service || payload.service_id || '66947d0917482239472b9807'
 
   let calculatedPrice: number | undefined
+  let originalPrice: number | undefined
   let calculatedDistance: number | undefined
-  let previewList: any[] = []
+  let calculatedDuration: number | undefined
+  let previewList: Array<Record<string, unknown>> = []
+  let lastErrorMessage = ''
 
-  // 1. Thử gọi POST /api/integration-partner/calculate
+  // 1. Gọi POST /api/integration-partner/calculate
   try {
-    const calcRes = await partnerFetch<{ data?: { price_guest?: number; price_guest_after?: number }; success?: boolean }>(
+    const calcRes = await partnerFetch<{
+      data?: { price_guest?: number, price_guest_after?: number, distance?: number, duration?: number }
+      message?: string
+      success?: boolean
+    }>(
       `${baseUrl}/api/integration-partner/calculate`,
       {
         method: 'POST',
@@ -292,16 +255,30 @@ export async function calculatePartnerOrder(payload: PartnerCalculatePayload): P
       }
     )
 
-    if (calcRes?.data?.price_guest_after || calcRes?.data?.price_guest) {
-      calculatedPrice = calcRes.data.price_guest_after || calcRes.data.price_guest
+    const priceAfter = calcRes?.data?.price_guest_after
+    const priceBefore = calcRes?.data?.price_guest
+    if (typeof priceAfter === 'number' && priceAfter > 0) {
+      calculatedPrice = priceAfter
+      originalPrice = typeof priceBefore === 'number' && priceBefore > 0 ? priceBefore : priceAfter
+    } else if (typeof priceBefore === 'number' && priceBefore > 0) {
+      calculatedPrice = priceBefore
+      originalPrice = priceBefore
+    }
+
+    if (typeof calcRes?.data?.distance === 'number' && calcRes.data.distance > 0) {
+      calculatedDistance = calcRes.data.distance
+    }
+    if (typeof calcRes?.data?.duration === 'number' && calcRes.data.duration > 0) {
+      calculatedDuration = calcRes.data.duration
     }
   } catch (err) {
-    console.warn('[PartnerAPI] /api/integration-partner/calculate warning:', (err as Error).message)
+    lastErrorMessage = err instanceof Error ? err.message : String(err)
+    console.warn('[PartnerAPI] /api/integration-partner/calculate warning:', lastErrorMessage)
   }
 
-  // 2. Gọi thêm /api/order/preview-v2 để lấy danh sách đầy đủ các gói cước và khoảng cách (distance)
+  // 2. Gọi /api/order/preview-v2 để lấy danh sách gói cước và khoảng cách thật
   try {
-    const previewRes = await partnerFetch<any[]>(
+    const previewRes = await partnerFetch<Array<Record<string, unknown>>>(
       `${baseUrl}/api/order/preview-v2`,
       {
         method: 'POST',
@@ -323,38 +300,56 @@ export async function calculatePartnerOrder(payload: PartnerCalculatePayload): P
 
     if (Array.isArray(previewRes)) {
       previewList = previewRes
-      const match = previewRes.find(p => p.id_service === serviceId)
+      const match = previewRes.find(p => p.id_service === serviceId) || previewRes[0]
       if (match) {
-        if (!calculatedPrice) calculatedPrice = match.price_guest_after || match.price_guest || match.price
-        calculatedDistance = match.distance
-      } else if (previewRes.length > 0 && !calculatedPrice) {
-        calculatedPrice = previewRes[0].price_guest_after || previewRes[0].price_guest || previewRes[0].price
-        calculatedDistance = previewRes[0].distance
+        const mAfter = Number(match.price_guest_after || 0)
+        const mBefore = Number(match.price_guest || 0)
+        const mPrice = Number(match.price || 0)
+        const chosen = mAfter || mBefore || mPrice
+        if (!calculatedPrice && chosen > 0) {
+          calculatedPrice = chosen
+          originalPrice = mBefore || chosen
+        }
+        const dist = Number(match.distance || 0)
+        if (!calculatedDistance && dist > 0) {
+          calculatedDistance = dist
+        }
+        const dur = Number(match.duration || 0)
+        if (!calculatedDuration && dur > 0) {
+          calculatedDuration = dur
+        }
       }
     }
   } catch (err) {
-    console.warn('[PartnerAPI] preview-v2 warning:', (err as Error).message)
+    const previewErr = err instanceof Error ? err.message : String(err)
+    if (!lastErrorMessage) lastErrorMessage = previewErr
+    console.warn('[PartnerAPI] preview-v2 warning:', previewErr)
   }
 
-  // Nếu cả hai đều không lấy được giá do địa chỉ hoặc lỗi, fallback tính toán khoảng cách/giá hợp lý
-  if (!calculatedPrice) {
-    // Mặc định chuyến TP.HCM - Vũng Tàu ~ 95-100km: 5 chỗ 750k - 900k, 7 chỗ 850k - 1100k
-    const is7Seats = serviceId === '66947cea17482239472b88e8' || payload.car?.includes('7')
-    calculatedPrice = is7Seats ? 850000 : 750000
-    calculatedDistance = 99
+  if (!calculatedPrice || calculatedPrice <= 0) {
+    throw Object.assign(
+      new Error(
+        lastErrorMessage
+        || 'Hệ thống đối tác Happy Trip chưa có báo giá tự động cho tuyến đường hoặc địa điểm này.'
+      ),
+      { statusCode: 422 }
+    )
   }
+
+  const finalOriginal = originalPrice && originalPrice > 0 ? originalPrice : calculatedPrice
+  const is7Seats = serviceId === '66947cea17482239472b88e8' || Boolean(payload.car?.includes('7'))
 
   return {
     price: calculatedPrice,
-    original_price: calculatedPrice,
+    original_price: finalOriginal,
     discount_price: calculatedPrice,
-    price_guest: calculatedPrice,
+    price_guest: finalOriginal,
     price_guest_after: calculatedPrice,
-    distance: calculatedDistance || 99,
-    duration: Math.round((calculatedDistance || 99) * 1.5), // ước lượng phút
+    distance: calculatedDistance,
+    duration: calculatedDuration ?? (calculatedDistance ? Math.round(calculatedDistance * 1.5) : undefined),
     service_id: serviceId,
-    service_name: serviceId === '66947cea17482239472b88e8' ? 'Bao chuyến 7 chỗ (1 chiều)' : 'Bao chuyến 5 chỗ (1 chiều)',
-    car_type: serviceId === '66947cea17482239472b88e8' ? '7 chỗ' : '5 chỗ',
+    service_name: is7Seats ? 'Bao chuyến 7 chỗ (1 chiều)' : 'Bao chuyến 5 chỗ (1 chiều)',
+    car_type: is7Seats ? '7 chỗ' : '5 chỗ',
     previews: previewList
   }
 }
@@ -385,9 +380,9 @@ export async function createPartnerOrder(payload: PartnerCreateOrderPayload): Pr
 
   try {
     const response = await partnerFetch<{
-      data?: { id?: string; short_id?: string; status?: string };
-      message?: string;
-      success?: boolean;
+      data?: { id?: string, short_id?: string, status?: string }
+      message?: string
+      success?: boolean
     }>(
       `${baseUrl}/api/integration-partner/request`,
       {
@@ -408,19 +403,21 @@ export async function createPartnerOrder(payload: PartnerCreateOrderPayload): Pr
         message: response?.message || 'Tạo đơn hàng đối tác thành công',
         data: response?.data
       }
-    } else {
-      return {
-        success: false,
-        message: response?.message || 'Không thể tạo đơn hàng đối tác',
-        data: response
-      }
     }
-  } catch (error: any) {
-    console.error('[PartnerAPI] createPartnerOrder error:', error?.data || error?.message)
+
     return {
       success: false,
-      message: error?.data?.message || (typeof error?.data === 'string' ? error.data : 'Không thể kết nối máy chủ tạo đơn đối tác.'),
-      data: error?.data
+      message: response?.message || 'Không thể tạo đơn hàng đối tác',
+      data: response
+    }
+  } catch (error) {
+    const errObj = error as { data?: unknown, message?: string }
+    const dataObj = typeof errObj?.data === 'object' && errObj.data !== null ? (errObj.data as { message?: string }) : null
+    console.error('[PartnerAPI] createPartnerOrder error:', errObj?.data || errObj?.message)
+    return {
+      success: false,
+      message: dataObj?.message || (typeof errObj?.data === 'string' ? errObj.data : 'Không thể kết nối máy chủ tạo đơn đối tác.'),
+      data: errObj?.data
     }
   }
 }

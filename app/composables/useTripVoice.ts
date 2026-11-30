@@ -3,40 +3,25 @@ import { aiVoiceService } from '~/services/ai-voice.service'
 
 export type PermissionStatus = 'prompt' | 'granted' | 'denied' | 'unsupported'
 export type VoiceSpeakerMode = 'idle' | 'user' | 'assistant'
-export type VoiceServerMode = 'live' | 'demo' | 'checking'
+export type VoiceServerMode = 'live' | 'checking' | 'error'
 export type VoiceErrorKind = 'not_configured' | 'auth' | 'rate_limited' | 'connection'
+export type SessionEndedReason = 'timeout' | 'disconnected' | null
 
-export interface VoiceScenario {
-  id: string
-  title: string
-  guest: string
-  trip: string
+export interface ResumeSessionContext {
+  bookingForm?: Record<string, unknown>
+  missingFields?: string[]
+  fareQuote?: unknown
+  summary?: string
 }
 
-export const VOICE_SCENARIOS: Record<string, VoiceScenario> = {
-  '1': {
-    id: '1',
-    title: 'Bàn Cờ ➔ Vũng Tàu (Xe 5 chỗ, sáng mai)',
-    guest: 'Dạ cho anh đặt xe đón ở số 3 Nguyễn Thiện Thuật, Phường Bàn Cờ đi Vũng Tàu, sáng mai 7 giờ, nhà có 2 người lớn 2 trẻ em, mang 2 vali vừa, anh chọn xe 5 chỗ.',
-    trip: 'Dạ, em ghi nhận xe 5 chỗ đón tại số 3 Nguyễn Thiện Thuật, Phường Bàn Cờ đi Vũng Tàu sáng mai 7:00 cho 2 người lớn, 2 trẻ em ạ.'
-  },
-  '2': {
-    id: '2',
-    title: 'Quận 3 ➔ Vũng Tàu (Xe 7 chỗ, 4 khách lớn)',
-    guest: 'Tôi muốn đón ở Quận 3 đi Vũng Tàu sáng mai 7 giờ, đoàn có 4 người lớn và 4 vali to, lấy xe 7 chỗ nhé.',
-    trip: 'Dạ, 4 người lớn và 4 vali to thì xe 7 chỗ sẽ thoải mái nhất ạ. Em ghi nhận xe 7 chỗ đi Vũng Tàu sáng mai 7:00.'
-  },
-  '3': {
-    id: '3',
-    title: 'Bàn Cờ ➔ Vũng Tàu (Chiều nay 14:00)',
-    guest: 'Đón anh ở số 6 Nguyễn Thiện Thuật, Phường Bàn Cờ đi Vũng Tàu lúc 14 giờ chiều hôm nay, đi xe 5 chỗ.',
-    trip: 'Dạ, em đã ghi nhận xe 5 chỗ đón tại số 6 Nguyễn Thiện Thuật, Phường Bàn Cờ đi Vũng Tàu lúc 14:00 hôm nay ạ.'
-  }
-}
+export type VoiceToolHandler = (name: string, args: Record<string, unknown>) => Promise<unknown> | unknown
 
 export const useVoiceModalState = () => useState<boolean>('voice-booking-modal-open', () => false)
 
-export function useTripVoice() {
+export function useTripVoice(options?: {
+  onToolCall?: VoiceToolHandler
+  getResumeContext?: () => ResumeSessionContext
+}) {
   // Trạng thái quyền micro
   const permissionStatus = ref<PermissionStatus>('prompt')
   const permissionError = ref<string | null>(null)
@@ -50,9 +35,11 @@ export function useTripVoice() {
   const isMuted = ref(false)
   const statusMessage = ref('Sẵn sàng kết nối')
 
-  // Lỗi kết nối trợ lý AI (không tự fallback sang Demo/Web Speech)
+  // Lỗi kết nối trợ lý AI & trạng thái tiếp tục phiên (không fallback sang Demo)
   const voiceError = ref<string | null>(null)
   const voiceErrorKind = ref<VoiceErrorKind | null>(null)
+  const canResumeSession = ref(false)
+  const sessionEndedReason = ref<SessionEndedReason>(null)
 
   // Transcript hội thoại
   const userTranscript = ref('')
@@ -60,8 +47,11 @@ export function useTripVoice() {
   const inputParts = ref<string[]>([])
   const outputParts = ref<string[]>([])
 
+  // Sự kiện chuyển CSKH phát sinh từ tool call (khi UI lắng nghe)
+  const cskhHandoffEvent = ref<Record<string, unknown> | null>(null)
+
   // Âm thanh và visualizer
-  const audioLevel = ref(0) // 0 đến 100
+  const audioLevel = ref(0)
   const waveformData = ref<number[]>(new Array(24).fill(8))
   const speakerMode = ref<VoiceSpeakerMode>('idle')
 
@@ -87,17 +77,26 @@ export function useTripVoice() {
 
   let animationFrameId: number | null = null
   let sessionTimer: ReturnType<typeof setTimeout> | null = null
-  const MAX_SESSION_MS = 120000 // Tối đa 2 phút mỗi phiên
+  const MAX_SESSION_MS = 180000 // Tối đa 3 phút mỗi phiên
 
-  // WebRTC
+  // WebRTC & DataChannel
   let pc: RTCPeerConnection | null = null
   let dc: RTCDataChannel | null = null
-
-  // Web Speech API
-  let recognition: any = null
+  const handledCallIds = new Set<string>()
+  let activeToolHandler: VoiceToolHandler | null = options?.onToolCall ?? null
+  let resumeContextProvider: (() => ResumeSessionContext) | null = options?.getResumeContext ?? null
+  let onDataChannelOpenCallback: (() => void) | null = null
 
   // Danh sách callbacks lắng nghe transcript mới
   const speechDeltaListeners = new Set<(delta: string, fullTranscript: string) => void>()
+
+  const setToolHandler = (handler: VoiceToolHandler | null) => {
+    activeToolHandler = handler
+  }
+
+  const setResumeContextProvider = (provider: (() => ResumeSessionContext) | null) => {
+    resumeContextProvider = provider
+  }
 
   /**
    * Đăng ký callback khi có đoạn lời nói mới từ khách
@@ -109,7 +108,7 @@ export function useTripVoice() {
 
   const emitSpeechDelta = (delta: string) => {
     const full = userTranscript.value
-    speechDeltaListeners.forEach(listener => {
+    speechDeltaListeners.forEach((listener) => {
       try {
         listener(delta, full)
       } catch (e) {
@@ -155,7 +154,7 @@ export function useTripVoice() {
           }
         }
       }
-    } catch (_) {
+    } catch {
       // Permissions API có thể không hỗ trợ microphone query trên một số trình duyệt
     }
 
@@ -167,7 +166,7 @@ export function useTripVoice() {
    */
   const initAudioContext = async (stream: MediaStream) => {
     try {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
       if (!AudioCtx) return
 
       if (!audioContext || audioContext.state === 'closed') {
@@ -178,7 +177,6 @@ export function useTripVoice() {
         await audioContext.resume()
       }
 
-      // Tạo Analyser cho Mic của người dùng
       localAnalyser = audioContext.createAnalyser()
       localAnalyser.fftSize = 64
       localAnalyser.smoothingTimeConstant = 0.85
@@ -206,7 +204,6 @@ export function useTripVoice() {
       let activeLevel = 0
       const bars: number[] = []
 
-      // 1. Kiểm tra âm thanh AI phát ra (remote WebRTC hoặc MP3 TTS)
       let assistantSignal = 0
       const assistantAnalyser = remoteAnalyser || ttsAnalyser
       if (assistantAnalyser) {
@@ -218,25 +215,20 @@ export function useTripVoice() {
         assistantSignal = Math.min(100, Math.round((sum / 24 / 255) * 100))
       }
 
-      // 2. Kiểm tra nếu đang nói bằng Web SpeechSynthesis (giọng trình duyệt)
-      const isSynthesisSpeaking = typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis.speaking
-
-      if (assistantSignal > 8 || isSynthesisSpeaking || isTtsPlaying.value) {
+      if (assistantSignal > 8 || isTtsPlaying.value) {
         speakerMode.value = 'assistant'
-        // Có analyser thật thì lấy theo âm thanh; không có thì mô phỏng sóng
-        const useSynthWave = isSynthesisSpeaking || (isTtsPlaying.value && assistantSignal <= 8)
-        activeLevel = useSynthWave
+        const useSimWave = isTtsPlaying.value && assistantSignal <= 8
+        activeLevel = useSimWave
           ? Math.max(assistantSignal, 45 + Math.sin(Date.now() / 90) * 35)
           : assistantSignal
 
         for (let i = 0; i < 24; i++) {
           const raw = dataArrayRemote[i] || 0
           const synthSim = Math.abs(Math.sin((Date.now() / 150) + i * 0.4)) * 75 + 15
-          const val = useSynthWave ? Math.round(synthSim) : Math.round((raw / 255) * 100)
+          const val = useSimWave ? Math.round(synthSim) : Math.round((raw / 255) * 100)
           bars.push(Math.max(12, Math.min(val, 100)))
         }
       } else {
-        // 3. Kiểm tra âm thanh Microphone của người dùng
         let userSignal = 0
         if (localAnalyser && !isMuted.value) {
           localAnalyser.getByteFrequencyData(dataArrayLocal)
@@ -256,7 +248,6 @@ export function useTripVoice() {
             bars.push(Math.max(10, Math.min(val, 100)))
           }
         } else {
-          // Trạng thái nghỉ (idle wave)
           speakerMode.value = 'idle'
           activeLevel = 4
           const time = Date.now() / 400
@@ -276,9 +267,6 @@ export function useTripVoice() {
     animationFrameId = requestAnimationFrame(updateVisualizer)
   }
 
-  /**
-   * Dừng vòng lặp visualizer
-   */
   const stopVisualizerLoop = () => {
     if (animationFrameId !== null) {
       cancelAnimationFrame(animationFrameId)
@@ -290,8 +278,7 @@ export function useTripVoice() {
   }
 
   /**
-   * QUY TRÌNH BẮT BUỘC CẤP QUYỀN MICROPHONE
-   * Gọi navigator.mediaDevices.getUserMedia({ audio: true })
+   * Xin cấp quyền Microphone trên trình duyệt
    */
   const requestPermissions = async (): Promise<boolean> => {
     if (typeof window === 'undefined') return false
@@ -318,39 +305,26 @@ export function useTripVoice() {
       permissionStatus.value = 'granted'
       permissionError.value = null
 
-      // Khởi tạo AudioContext & Analyser cho sóng âm
       await initAudioContext(stream)
       return true
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const detail = err as { name?: string, message?: string }
       console.warn('[useTripVoice] Quyền Micro bị từ chối hoặc lỗi:', err)
-      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+      if (detail?.name === 'NotAllowedError' || detail?.name === 'PermissionDeniedError') {
         permissionStatus.value = 'denied'
         permissionError.value = 'Trình duyệt chưa được cấp quyền Microphone. Vui lòng nhấn vào biểu tượng ổ khóa hoặc cài đặt trên thanh địa chỉ để BẬT Micro và thử lại.'
-      } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+      } else if (detail?.name === 'NotFoundError' || detail?.name === 'DevicesNotFoundError') {
         permissionStatus.value = 'unsupported'
         permissionError.value = 'Không tìm thấy Microphone nào trên thiết bị của bạn. Vui lòng cắm tai nghe hoặc kiểm tra lại thiết bị thu âm.'
       } else {
         permissionStatus.value = 'denied'
-        permissionError.value = `Lỗi truy cập Microphone: ${err.message || 'Không xác định'}`
+        permissionError.value = `Lỗi truy cập Microphone: ${detail?.message || 'Không xác định'}`
       }
       return false
     }
   }
 
-  // Khởi tạo và theo dõi danh sách giọng đọc của trình duyệt
-  let availableVoices: SpeechSynthesisVoice[] = []
-  const loadVoices = () => {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      availableVoices = window.speechSynthesis.getVoices()
-    }
-  }
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    loadVoices()
-    window.speechSynthesis.onvoiceschanged = loadVoices
-  }
-
-  // ─── Giọng nữ tiếng Việt (MP3 từ server) ──────────────────────────────
-  /** Dừng mọi âm thanh giọng trợ lý đang phát (MP3 TTS + Web Speech API) */
+  // ─── Phát lại MP3 TTS từ server ────────────────────────────────────────
   const stopAssistantPlayback = () => {
     ttsPlaybackId++
 
@@ -386,22 +360,10 @@ export function useTripVoice() {
       ttsObjectUrl = null
     }
 
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel()
-      } catch {
-        // bỏ qua khi trình duyệt không hỗ trợ
-      }
-    }
-
     isTtsPlaying.value = false
     speakerMode.value = 'idle'
   }
 
-  /**
-   * Lấy (hoặc tạo) thẻ audio phát giọng nữ tiếng Việt.
-   * Gắn analyser để visualizer nhảy theo giọng thật khi có AudioContext.
-   */
   const ensureTtsAudio = (): HTMLAudioElement | null => {
     if (typeof window === 'undefined') return null
 
@@ -429,7 +391,6 @@ export function useTripVoice() {
     return ttsAudio
   }
 
-  /** Phát MP3 giọng nữ tiếng Việt; trả về true nếu phát xong bình thường. */
   const playTtsBlob = (blob: Blob, playbackId: number): Promise<boolean> => {
     return new Promise((resolve) => {
       const audio = ensureTtsAudio()
@@ -491,111 +452,23 @@ export function useTripVoice() {
     })
   }
 
-  const VIETNAMESE_VOICE_HINTS = ['hoai my', 'hoài my', 'linh', 'huyen', 'huyền', 'thuy', 'thủy', 'mai', 'lan', 'hong', 'hồng', 'female', 'nữ']
-
-  /** Chọn giọng nữ tiếng Việt trong danh sách giọng của trình duyệt */
-  const pickVietnameseVoice = (voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null => {
-    const isVietnamese = (v: SpeechSynthesisVoice) => {
-      const lang = (v.lang || '').toLowerCase()
-      const name = (v.name || '').toLowerCase()
-      return lang.startsWith('vi') || lang.includes('-vn') || name.includes('vietnam') || name.includes('tiếng việt')
-    }
-
-    const viVoices = voices.filter(isVietnamese)
-    if (viVoices.length === 0) return null
-
-    const femaleVoice = viVoices.find((v) => {
-      const name = (v.name || '').toLowerCase()
-      return VIETNAMESE_VOICE_HINTS.some(hint => name.includes(hint))
-    })
-
-    return femaleVoice ?? viVoices[0] ?? null
-  }
-
   /**
-   * Phương án cuối: giọng tiếng Việt của trình duyệt (chỉ dùng khi server TTS lỗi).
-   * Không bao giờ đọc tiếng Việt bằng giọng tiếng Anh.
-   */
-  const speakWithBrowserVoice = (text: string, playbackId: number): Promise<void> => {
-    return new Promise((resolve) => {
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-        resolve()
-        return
-      }
-
-      try {
-        window.speechSynthesis.cancel()
-        window.speechSynthesis.resume()
-
-        if (availableVoices.length === 0) {
-          availableVoices = window.speechSynthesis.getVoices()
-        }
-
-        const viVoice = pickVietnameseVoice(availableVoices)
-
-        if (!viVoice) {
-          statusMessage.value = 'Thiết bị chưa cài giọng tiếng Việt. Bấm nút loa cạnh câu trả lời để nghe giọng nữ tiếng Việt.'
-          resolve()
-          return
-        }
-
-        const utterance = new SpeechSynthesisUtterance(text)
-        utterance.rate = 1.05
-        utterance.pitch = 1.0
-        utterance.voice = viVoice
-        utterance.lang = viVoice.lang || 'vi-VN'
-
-        const finish = () => {
-          if (playbackId === ttsPlaybackId) speakerMode.value = 'idle'
-          resolve()
-        }
-        utterance.onend = finish
-        utterance.onerror = (e) => {
-          console.warn('[useTripVoice] SpeechSynthesis error:', e)
-          finish()
-        }
-
-        speakerMode.value = 'assistant'
-        window.speechSynthesis.speak(utterance)
-
-        // Workaround chống lỗi Chrome tự động pause SpeechSynthesis khi nói câu dài
-        const resumeInterval = setInterval(() => {
-          if (typeof window === 'undefined' || !window.speechSynthesis.speaking) {
-            clearInterval(resumeInterval)
-          } else {
-            window.speechSynthesis.resume()
-          }
-        }, 300)
-      } catch (e) {
-        console.warn('[useTripVoice] SpeechSynthesis error:', e)
-        if (playbackId === ttsPlaybackId) speakerMode.value = 'idle'
-        resolve()
-      }
-    })
-  }
-
-  /**
-   * Phát câu trả lời của trợ lý bằng giọng NỮ TIẾNG VIỆT.
-   * Ưu tiên MP3 tổng hợp từ server /api/ai-voice/tts,
-   * chỉ fallback Web Speech API (vi-VN) khi server lỗi.
+   * Phát lại câu trả lời của trợ lý bằng MP3 TTS từ server /api/ai-voice/tts
    */
   const speakTrip = async (text: string): Promise<void> => {
     const clean = (text || '').trim()
     if (!clean) return
 
-    // Câu mới: dừng câu đang đọc trước, không chồng tiếng
     stopAssistantPlayback()
     const playbackId = ttsPlaybackId
-
     speakerMode.value = 'assistant'
 
-    // 1. Ưu tiên giọng nữ tiếng Việt tổng hợp từ server
     try {
       if (audioContext && audioContext.state === 'suspended') {
         try {
           await audioContext.resume()
         } catch {
-          // bỏ qua: AudioContext có thể đã bị đóng
+          // bỏ qua nếu AudioContext đã đóng
         }
       }
 
@@ -603,152 +476,164 @@ export function useTripVoice() {
       if (playbackId !== ttsPlaybackId) return
 
       if (blob && blob.size > 0) {
-        const played = await playTtsBlob(blob, playbackId)
-        if (played || playbackId !== ttsPlaybackId) return
+        await playTtsBlob(blob, playbackId)
+      } else {
+        speakerMode.value = 'idle'
       }
     } catch (err) {
-      console.warn('[useTripVoice] Lỗi TTS server, chuyển sang giọng trình duyệt:', err)
+      console.warn('[useTripVoice] Lỗi TTS server:', err)
+      if (playbackId === ttsPlaybackId) speakerMode.value = 'idle'
     }
-
-    if (playbackId !== ttsPlaybackId) return
-
-    // 2. Phương án cuối: giọng tiếng Việt của trình duyệt
-    await speakWithBrowserVoice(clean, playbackId)
   }
 
-  /**
-   * Khởi động nhận diện giọng nói tiếng Việt qua Web Speech API (Demo / Fallback)
-   */
-  const startBrowserSpeech = () => {
-    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
-    if (!SpeechRecognition) {
-      statusMessage.value = 'Trình duyệt không hỗ trợ Web Speech API. Bạn có thể sử dụng các kịch bản mẫu bên dưới.'
-      isConnecting.value = false
-      isConnected.value = true
-      return
+  // ─── Xử lý Tool Calling trên WebRTC DataChannel ───────────────────────
+  const sendDataChannelEvent = (payload: Record<string, unknown>): boolean => {
+    if (!dc || dc.readyState !== 'open') return false
+    try {
+      dc.send(JSON.stringify(payload))
+      return true
+    } catch (err) {
+      console.warn('[useTripVoice] Không gửi được event qua DataChannel:', err)
+      return false
     }
+  }
+
+  const parseToolArgs = (rawArgs: unknown): Record<string, unknown> => {
+    if (!rawArgs) return {}
+    if (typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      return rawArgs as Record<string, unknown>
+    }
+    if (typeof rawArgs === 'string') {
+      try {
+        const parsed = JSON.parse(rawArgs)
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? parsed as Record<string, unknown>
+          : {}
+      } catch {
+        return {}
+      }
+    }
+    return {}
+  }
+
+  const executeFunctionCall = async (callId: string, name: string, rawArgs: unknown) => {
+    if (!callId || !name || handledCallIds.has(callId)) return
+    handledCallIds.add(callId)
+
+    const args = parseToolArgs(rawArgs)
+    let output: unknown
 
     try {
-      recognition = new SpeechRecognition()
-      recognition.lang = 'vi-VN'
-      recognition.continuous = true
-      recognition.interimResults = true
-
-      recognition.onstart = () => {
-        isConnecting.value = false
-        isConnected.value = true
-        statusMessage.value = 'Trip đang lắng nghe 🎙️ (Trình duyệt vi-VN)'
-
-        const welcome = 'Dạ em chào anh chị! Em là Trip, trợ lý đặt xe của Happy Trip. Anh/chị đi từ đâu đến đâu để em báo giá ạ?'
-        assistantTranscript.value = welcome
-        speakTrip(welcome)
+      if (activeToolHandler) {
+        output = await activeToolHandler(name, args)
+      } else if (name === 'list_locations') {
+        const res = await aiVoiceService.listLocations({
+          city: typeof args.city === 'string' ? args.city : undefined,
+          query: typeof args.query === 'string' ? args.query : undefined
+        })
+        output = { ok: true, ...res }
+      } else if (name === 'resolve_location') {
+        output = await aiVoiceService.resolveLocation(args)
+      } else if (name === 'calculate_trip_fare') {
+        output = await aiVoiceService.calculate(args as Parameters<typeof aiVoiceService.calculate>[0])
+      } else if (name === 'request_cskh_handoff') {
+        cskhHandoffEvent.value = { ...args, requestedAt: new Date().toISOString() }
+        output = { ok: true, handedOff: true, ...args }
+      } else {
+        output = { ok: false, error: `Chưa đăng ký bộ xử lý tool ${name}` }
       }
 
-      let demoReplyTimer: any = null
-      const triggerDemoReply = (text: string) => {
-        clearTimeout(demoReplyTimer)
-        demoReplyTimer = setTimeout(() => {
-          if (!isConnected.value || isStopping.value) return
-          const tLower = text.toLowerCase()
-          let reply = 'Dạ em đã ghi nhận thông tin chuyến đi của mình rồi ạ.'
-
-          if (tLower.includes('5 chỗ') || tLower.includes('7 chỗ')) {
-            reply = 'Dạ em ghi nhận loại xe mình chọn. Em đang kiểm tra lộ trình và tính giá cước cho anh chị ngay ạ.'
-          } else if (tLower.includes('vũng tàu') || tLower.includes('đà lạt') || tLower.includes('đồng nai') || tLower.includes('hồ chí minh')) {
-            reply = 'Dạ em đã có điểm đến. Nhà mình đi bao nhiêu người và có nhiều hành lý không ạ?'
-          } else if (tLower.includes('người lớn') || tLower.includes('trẻ em') || tLower.includes('người') || tLower.includes('khách')) {
-            reply = 'Dạ ít hành lý mình chọn xe 5 chỗ, nhiều hành lý thì xe 7 chỗ sẽ thoải mái hơn. Mình muốn đón lúc mấy giờ ạ?'
-          } else if (tLower.includes('sáng mai') || tLower.includes('hôm nay') || tLower.includes('giờ') || tLower.includes('chiều')) {
-            reply = 'Dạ em đã ghi nhận thời gian khởi hành. Anh chị xác nhận giúp em thông tin trên màn hình nhé.'
-          }
-
-          assistantTranscript.value = reply
-          outputParts.value.push(reply)
-          speakTrip(reply)
-        }, 1200)
+      if (name === 'request_cskh_handoff') {
+        cskhHandoffEvent.value = (output && typeof output === 'object'
+          ? output as Record<string, unknown>
+          : { handedOff: true })
       }
-
-      recognition.onresult = (event: any) => {
-        let interim = ''
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          const trans = event.results[i][0].transcript
-          if (event.results[i].isFinal) {
-            const clean = trans.trim() + ' '
-            inputParts.value.push(clean)
-            userTranscript.value = inputParts.value.join('').slice(-800)
-            emitSpeechDelta(clean)
-            triggerDemoReply(userTranscript.value)
-          } else {
-            interim += trans
-          }
-        }
-        userTranscript.value = (inputParts.value.join('') + interim).slice(-800)
+    } catch (err: unknown) {
+      const detail = err as { data?: { message?: string }, statusMessage?: string, message?: string }
+      output = {
+        ok: false,
+        error: detail?.data?.message || detail?.statusMessage || detail?.message || `Lỗi thực thi tool ${name}`
       }
-
-      recognition.onerror = (err: any) => {
-        console.warn('[useTripVoice] SpeechRecognition error:', err.error)
-        if (err.error === 'not-allowed') {
-          permissionStatus.value = 'denied'
-          permissionError.value = 'Microphone đã bị chặn trong khi đàm thoại.'
-          stopSession()
-        }
-      }
-
-      recognition.onend = () => {
-        // Tự động khởi động lại nếu phiên vẫn đang kết nối
-        if (isConnected.value && !isStopping.value) {
-          try {
-            recognition.start()
-          } catch (_) {}
-        }
-      }
-
-      recognition.start()
-
-      // Hẹn giờ kết thúc tối đa
-      sessionTimer = setTimeout(() => {
-        statusMessage.value = 'Phiên đàm thoại mẫu kết thúc sau 2 phút.'
-        stopSession()
-      }, MAX_SESSION_MS)
-
-    } catch (e: any) {
-      console.warn('[useTripVoice] Lỗi khởi động Web Speech API:', e)
-      statusMessage.value = 'Lỗi khởi động nhận diện: ' + (e?.message || '')
-      stopSession()
     }
+
+    if (!dc || dc.readyState !== 'open') return
+
+    sendDataChannelEvent({
+      type: 'conversation.item.create',
+      event_id: `tool_out_${Date.now()}`,
+      item: {
+        type: 'function_call_output',
+        call_id: callId,
+        output: JSON.stringify(output)
+      }
+    })
+
+    sendDataChannelEvent({
+      type: 'response.create',
+      event_id: `resp_tool_${Date.now()}`
+    })
   }
 
   /**
    * Xử lý sự kiện nhận từ OpenAI Live WebRTC DataChannel
    */
-  const handleLiveEvent = (e: any) => {
-    if (e.type === 'session.started') {
+  const handleLiveEvent = (e: Record<string, unknown>) => {
+    const eventType = String(e.type || '')
+
+    if (eventType === 'session.started' || eventType === 'session.created') {
       isConnected.value = true
       isConnecting.value = false
+      mode.value = 'live'
       statusMessage.value = 'Trip đang lắng nghe 🎙️ (OpenAI Live WebRTC)'
+      onDataChannelOpenCallback?.()
       return
     }
 
-    if (e.type === 'session.input_transcript.delta' && typeof e.delta === 'string') {
+    if (
+      (eventType === 'session.input_transcript.delta' || eventType === 'conversation.item.input_audio_transcription.delta')
+      && typeof e.delta === 'string'
+    ) {
       inputParts.value.push(e.delta)
       userTranscript.value = inputParts.value.join('').slice(-800)
       emitSpeechDelta(e.delta)
       return
     }
 
-    if (e.type === 'session.output_transcript.delta' && typeof e.delta === 'string') {
+    if (
+      (eventType === 'session.output_transcript.delta'
+        || eventType === 'response.output_audio_transcript.delta'
+        || eventType === 'response.audio_transcript.delta')
+      && typeof e.delta === 'string'
+    ) {
       outputParts.value.push(e.delta)
       assistantTranscript.value = outputParts.value.join('').slice(-800)
       return
     }
 
-    if (e.type === 'error') {
-      const code = String(e.error?.code || e.code || '')
-      const msg = String(e.error?.message || e.message || '')
+    if (eventType === 'response.function_call_arguments.done') {
+      const callId = String(e.call_id || '')
+      const name = String(e.name || '')
+      void executeFunctionCall(callId, name, e.arguments)
+      return
+    }
+
+    if (eventType === 'response.output_item.done') {
+      const item = e.item as Record<string, unknown> | undefined
+      if (item?.type === 'function_call') {
+        const callId = String(item.call_id || '')
+        const name = String(item.name || '')
+        void executeFunctionCall(callId, name, item.arguments)
+      }
+      return
+    }
+
+    if (eventType === 'error') {
+      const errObj = (e.error || {}) as Record<string, unknown>
+      const code = String(errObj.code || e.code || '')
+      const msg = String(errObj.message || e.message || '')
       if (code === 'missing_scope' && msg.toLowerCase().includes('history compaction')) return
       console.warn('[useTripVoice] Live event error:', code, msg)
 
-      // Phân loại để khách thấy đúng nguyên nhân, không chỉ báo "lỗi kết nối"
       const signature = `${code} ${msg}`
       const kind: VoiceErrorKind = /rate_limit|quota|429/i.test(signature)
         ? 'rate_limited'
@@ -757,19 +642,19 @@ export function useTripVoice() {
           : 'connection'
 
       const detail = msg ? `${msg}${code ? ` (${code})` : ''}` : code
+      mode.value = 'error'
       setVoiceError(
         kind,
         detail
-          ? `Lỗi OpenAI Live: ${detail}. Vui lòng bấm "Thử lại" để kết nối lại.`
-          : 'Lỗi kết nối OpenAI Live. Vui lòng bấm "Thử lại" để kết nối lại.'
+          ? `Lỗi OpenAI Live: ${detail}. Vui lòng bấm "Tiếp tục phiên" hoặc "Thử lại" để kết nối lại.`
+          : 'Lỗi kết nối OpenAI Live. Vui lòng bấm "Tiếp tục phiên" hoặc "Thử lại" để kết nối lại.'
       )
 
-      // Kết thúc phiên đang lỗi để nút "Thử lại" mở được phiên mới
-      stopSession()
+      endSession('disconnected')
     }
   }
 
-  // ─── Báo lỗi kết nối OpenAI (KHÔNG tự fallback sang Demo) ─────────────
+  // ─── Quản lý lỗi kết nối (KHÔNG fallback sang Demo) ───────────────────
   const clearVoiceError = () => {
     voiceError.value = null
     voiceErrorKind.value = null
@@ -782,8 +667,7 @@ export function useTripVoice() {
     isConnecting.value = false
   }
 
-  /** Chuyển lỗi kỹ thuật thành thông báo thân thiện cho khách */
-  const describeSessionError = (err: unknown): { kind: VoiceErrorKind; message: string } => {
+  const describeSessionError = (err: unknown): { kind: VoiceErrorKind, message: string } => {
     const detail = (err || {}) as { statusCode?: number, status?: number, statusMessage?: string, message?: string }
     const status = Number(detail.statusCode || detail.status || 0)
     const raw = String(detail.statusMessage || detail.message || '').trim()
@@ -815,35 +699,93 @@ export function useTripVoice() {
     }
   }
 
+  const buildResumeContextMessage = (ctx: ResumeSessionContext): string => {
+    const filledForm: Record<string, string> = {}
+    if (ctx.bookingForm && typeof ctx.bookingForm === 'object') {
+      for (const [k, v] of Object.entries(ctx.bookingForm)) {
+        if (typeof v === 'string' && v.trim()) {
+          filledForm[k] = v.trim()
+        }
+      }
+    }
+
+    const missing = Array.isArray(ctx.missingFields) ? ctx.missingFields : []
+    const parts = [
+      '[Khôi phục phiên hội thoại sau khi kết nối bị ngắt hoặc hết thời lượng]: Khách đang tiếp tục cuộc gọi đặt xe đang dở. Không chào lại từ đầu và không bắt khách đọc lại các thông tin đã có.',
+      `Thông tin biểu mẫu hiện có: ${JSON.stringify(filledForm)}.`,
+      missing.length > 0
+        ? `Các trường còn thiếu theo thứ tự ưu tiên: ${missing.join(', ')}.`
+        : 'Biểu mẫu đã đủ các trường chính.'
+    ]
+
+    if (ctx.fareQuote && typeof ctx.fareQuote === 'object') {
+      parts.push(`Báo giá hiện tại: ${JSON.stringify(ctx.fareQuote)}.`)
+    }
+
+    if (ctx.summary?.trim()) {
+      parts.push(`Tóm tắt ngữ cảnh: ${ctx.summary.trim()}.`)
+    } else {
+      const recentUser = userTranscript.value.trim().slice(-250)
+      const recentAssistant = assistantTranscript.value.trim().slice(-250)
+      if (recentUser || recentAssistant) {
+        parts.push(`Đoạn trao đổi gần nhất — Khách: "${recentUser || '…'}"; Trip: "${recentAssistant || '…'}".`)
+      }
+    }
+
+    parts.push('Hãy nói một câu ngắn gọn xác nhận tiếp tục hỗ trợ và hỏi tiếp đúng thông tin còn thiếu tiếp theo (hoặc mời khách xác nhận nếu đã đủ).')
+    return parts.join(' ')
+  }
+
   /**
-   * Bắt đầu phiên kết nối AI Voice (kiểm tra quyền -> trạng thái server -> WebRTC Live).
-   * Nếu OpenAI lỗi hoặc chưa cấu hình -> báo lỗi rõ ràng, KHÔNG tự chuyển Demo.
+   * Mở phiên kết nối AI Voice Live qua WebRTC (dùng chung cho startSession và resumeSession).
+   * Lỗi server hoặc mất kết nối OpenAI -> báo voiceError rõ ràng và dừng phiên, không fallback Demo.
    */
-  const startSession = async () => {
+  const openLiveSession = async (sessionOptions: {
+    preserveTranscript: boolean
+    resumeContext?: ResumeSessionContext | null
+  }) => {
     if (isConnected.value || isConnecting.value) return
 
+    const { preserveTranscript, resumeContext = null } = sessionOptions
+
+    if (sessionTimer) {
+      clearTimeout(sessionTimer)
+      sessionTimer = null
+    }
+
     clearVoiceError()
+    handledCallIds.clear()
+    canResumeSession.value = false
+    sessionEndedReason.value = null
+    mode.value = 'checking'
     isConnecting.value = true
     isStopping.value = false
     statusMessage.value = 'Đang kiểm tra quyền Microphone...'
-    inputParts.value = []
-    outputParts.value = []
-    userTranscript.value = ''
-    assistantTranscript.value = ''
 
-    // BẮT BUỘC: Đảm bảo quyền Microphone đã được cấp
+    if (!preserveTranscript) {
+      cskhHandoffEvent.value = null
+      inputParts.value = []
+      outputParts.value = []
+      userTranscript.value = ''
+      assistantTranscript.value = ''
+    }
+
     if (permissionStatus.value !== 'granted' || !localStream) {
       const granted = await requestPermissions()
       if (!granted) {
         isConnecting.value = false
+        mode.value = 'error'
         statusMessage.value = 'Yêu cầu cấp quyền Micro để bắt đầu hội thoại.'
+        if (preserveTranscript) {
+          canResumeSession.value = true
+          sessionEndedReason.value = 'disconnected'
+        }
         return
       }
     }
 
     statusMessage.value = 'Đang kiểm tra trạng thái máy chủ...'
 
-    // 1. Kiểm tra trạng thái + cấu hình OpenAI từ server
     let serverStatus: Awaited<ReturnType<typeof aiVoiceService.getStatus>> | null = null
     try {
       serverStatus = await aiVoiceService.getStatus()
@@ -854,16 +796,19 @@ export function useTripVoice() {
 
     if (!serverStatus) {
       isConnected.value = false
+      mode.value = 'error'
       setVoiceError('connection', 'Không kiểm tra được trạng thái trợ lý AI. Vui lòng kiểm tra kết nối mạng rồi thử lại.')
+      if (preserveTranscript) {
+        canResumeSession.value = true
+        sessionEndedReason.value = 'disconnected'
+      }
       return
     }
 
     const hasLiveKey = Boolean(serverStatus.hasOpenAIKey && serverStatus.mode === 'live')
-    mode.value = hasLiveKey ? 'live' : 'demo'
-
-    // 2. Chưa cấu hình OpenAI -> báo lỗi rõ ràng, không tự chạy Demo
     if (!hasLiveKey) {
       isConnected.value = false
+      mode.value = 'error'
       setVoiceError(
         'not_configured',
         'Trợ lý giọng nói AI chưa được cấu hình OpenAI trên hệ thống. Vui lòng thử lại sau hoặc liên hệ bộ phận hỗ trợ.'
@@ -871,20 +816,16 @@ export function useTripVoice() {
       return
     }
 
-    // 3. Nếu server có OpenAI Key -> Thử kết nối WebRTC Live
     try {
-      statusMessage.value = 'Đang thiết lập kết nối WebRTC Live...'
-
+      statusMessage.value = preserveTranscript ? 'Đang nối lại kết nối WebRTC Live...' : 'Đang thiết lập kết nối WebRTC Live...'
       pc = new RTCPeerConnection()
 
-      // Gắn track micro vào PeerConnection
       if (localStream) {
-        localStream.getTracks().forEach(track => {
+        localStream.getTracks().forEach((track) => {
           if (localStream && pc) pc.addTrack(track, localStream)
         })
       }
 
-      // Xử lý Audio phát từ OpenAI Live
       pc.addEventListener('track', (e) => {
         remoteStream = e.streams[0] || null
         if (!remoteAudioElement) {
@@ -896,7 +837,6 @@ export function useTripVoice() {
           remoteAudioElement.play().catch(err => console.warn('Không thể tự động phát âm thanh:', err))
         }
 
-        // Gắn Analyser cho remote audio để visualize giọng AI
         if (audioContext && remoteStream) {
           try {
             remoteAnalyser = audioContext.createAnalyser()
@@ -910,28 +850,74 @@ export function useTripVoice() {
         }
       })
 
-      // Tạo DataChannel giao tiếp sự kiện hai chiều
-      dc = pc.createDataChannel('oai-events')
-      dc.addEventListener('message', ev => {
-        try {
-          handleLiveEvent(JSON.parse(ev.data))
-        } catch (_) {}
-      })
-      dc.addEventListener('close', () => {
-        if (!isStopping.value && isConnected.value) {
-          stopSession()
+      pc.addEventListener('connectionstatechange', () => {
+        const state = pc?.connectionState
+        if ((state === 'failed' || state === 'disconnected') && !isStopping.value && (isConnected.value || isConnecting.value)) {
+          mode.value = 'error'
+          setVoiceError('connection', 'Mất kết nối WebRTC tới trợ lý AI. Vui lòng bấm "Tiếp tục phiên" để kết nối lại.')
+          endSession('disconnected')
         }
       })
 
-      // Lưu ý: KHÔNG gửi { type: 'response.create' } để chào chủ động.
-      // Phiên realtime hiện tại không bật Responses delegation nên OpenAI trả:
-      // "invalid_request_error: response.create requires a session with Responses delegation."
-      // Trợ lý sẽ chào/hỏi theo instructions khi khách bắt đầu lượt nói đầu tiên.
+      dc = pc.createDataChannel('oai-events')
+
+      let resumeContextSent = false
+      const sendResumeContextIfReady = () => {
+        if (resumeContextSent || !resumeContext || !dc || dc.readyState !== 'open') return
+        resumeContextSent = true
+        const contextText = buildResumeContextMessage(resumeContext)
+        sendDataChannelEvent({
+          type: 'conversation.item.create',
+          event_id: `resume_ctx_${Date.now()}`,
+          item: {
+            type: 'message',
+            role: 'user',
+            content: [
+              {
+                type: 'input_text',
+                text: contextText
+              }
+            ]
+          }
+        })
+        sendDataChannelEvent({
+          type: 'response.create',
+          event_id: `resp_resume_${Date.now()}`
+        })
+      }
+      onDataChannelOpenCallback = resumeContext ? sendResumeContextIfReady : null
+
+      dc.addEventListener('open', () => {
+        sendResumeContextIfReady()
+      })
+      dc.addEventListener('message', (ev) => {
+        try {
+          const parsed = JSON.parse(ev.data)
+          if (parsed && typeof parsed === 'object') {
+            handleLiveEvent(parsed as Record<string, unknown>)
+          }
+        } catch {
+          // bỏ qua frame không phải JSON
+        }
+      })
+      dc.addEventListener('error', () => {
+        if (!isStopping.value && (isConnected.value || isConnecting.value)) {
+          mode.value = 'error'
+          setVoiceError('connection', 'Lỗi kênh dữ liệu OpenAI Realtime. Vui lòng bấm "Tiếp tục phiên".')
+          endSession('disconnected')
+        }
+      })
+      dc.addEventListener('close', () => {
+        if (!isStopping.value && isConnected.value) {
+          mode.value = 'error'
+          setVoiceError('connection', 'Kết nối với trợ lý AI đã bị ngắt. Vui lòng bấm "Tiếp tục phiên".')
+          endSession('disconnected')
+        }
+      })
 
       const offer = await pc.createOffer()
       await pc.setLocalDescription(offer)
 
-      // Chờ gom đủ ICE candidates
       await new Promise<void>((resolve, reject) => {
         if (!pc || pc.iceGatheringState === 'complete') return resolve()
         const timeout = setTimeout(() => {
@@ -953,7 +939,7 @@ export function useTripVoice() {
       const sdpBody = pc.localDescription?.sdp || ''
       const sessionResult = await aiVoiceService.createSession(sdpBody)
 
-      if (!sessionResult.sdp) {
+      if (sessionResult.demo || !sessionResult.sdp) {
         throw Object.assign(
           new Error(sessionResult.message || 'Không tạo được phiên trò chuyện với OpenAI.'),
           { statusCode: 502, statusMessage: sessionResult.message }
@@ -961,18 +947,20 @@ export function useTripVoice() {
       }
 
       await pc.setRemoteDescription({ type: 'answer', sdp: sessionResult.sdp })
+      mode.value = 'live'
       isConnected.value = true
       isConnecting.value = false
       statusMessage.value = 'Trip đang lắng nghe 🎙️ (OpenAI Live)'
+      sendResumeContextIfReady()
 
       sessionTimer = setTimeout(() => {
-        statusMessage.value = 'Phiên Live kết thúc sau 2 phút.'
-        stopSession()
+        statusMessage.value = 'Phiên Live kết thúc sau 3 phút. Nhấn "Tiếp tục phiên" để trò chuyện tiếp.'
+        endSession('timeout')
       }, MAX_SESSION_MS)
-
     } catch (err: unknown) {
       const detail = (err || {}) as { message?: string }
       console.warn('[useTripVoice] Lỗi kết nối OpenAI Live:', detail.message || err)
+      onDataChannelOpenCallback = null
       try {
         dc?.close()
       } catch {
@@ -986,49 +974,64 @@ export function useTripVoice() {
       pc = null
       dc = null
       isConnected.value = false
+      mode.value = 'error'
 
-      // Báo lỗi rõ ràng cho khách, không âm thầm chuyển sang Demo/Web Speech
       const described = describeSessionError(err)
       setVoiceError(described.kind, described.message)
+      if (preserveTranscript) {
+        canResumeSession.value = true
+        sessionEndedReason.value = 'disconnected'
+      }
     }
   }
 
   /**
-   * Kết thúc cuộc gọi và giải phóng tài nguyên
+   * Bắt đầu phiên AI Voice Live mới
    */
-  const stopSession = () => {
+  const startSession = async () => {
+    await openLiveSession({ preserveTranscript: false, resumeContext: null })
+  }
+
+  /**
+   * Tiếp tục phiên AI Voice khi hết 3 phút hoặc bị ngắt giữa chừng, giữ nguyên biểu mẫu & ngữ cảnh
+   */
+  const resumeSession = async (contextOverride?: ResumeSessionContext) => {
+    const context = contextOverride ?? resumeContextProvider?.() ?? {}
+    await openLiveSession({ preserveTranscript: true, resumeContext: context })
+  }
+
+  /**
+   * Kết thúc cuộc gọi và giải phóng tài nguyên WebRTC
+   */
+  const endSession = (reason: SessionEndedReason = null) => {
     if (isStopping.value) return
     isStopping.value = true
+    onDataChannelOpenCallback = null
 
     if (sessionTimer) {
       clearTimeout(sessionTimer)
       sessionTimer = null
     }
 
-    // Đóng DataChannel & WebRTC
+    handledCallIds.clear()
+
     try {
       if (dc?.readyState === 'open') {
         dc.send(JSON.stringify({ type: 'session.close', event_id: 'close_' + Date.now() }))
       }
-    } catch (_) {}
+    } catch {
+      // bỏ qua khi DataChannel đã đóng
+    }
 
     setTimeout(() => {
-      try { dc?.close() } catch (_) {}
-      try { pc?.close() } catch (_) {}
+      try { dc?.close() } catch { /* noop */ }
+      try { pc?.close() } catch { /* noop */ }
       pc = null
       dc = null
     }, 150)
 
-    // Dừng Web Speech API
-    if (recognition) {
-      try { recognition.stop() } catch (_) {}
-      recognition = null
-    }
-
-    // Dừng giọng trợ lý đang phát (MP3 TTS + Web Speech API)
     stopAssistantPlayback()
 
-    // Dừng remote audio
     if (remoteAudioElement) {
       remoteAudioElement.pause()
       remoteAudioElement.srcObject = null
@@ -1039,10 +1042,19 @@ export function useTripVoice() {
     isConnecting.value = false
     isStopping.value = false
     speakerMode.value = 'idle'
-    // Giữ nguyên thông báo lỗi (nếu có) để khách còn thấy và bấm Thử lại
-    if (!voiceError.value) {
+    sessionEndedReason.value = reason
+    canResumeSession.value = reason === 'timeout' || reason === 'disconnected'
+
+    if (!voiceError.value && reason !== 'timeout') {
       statusMessage.value = 'Đã kết thúc cuộc gọi. Thông tin chuyến đi được lưu giữ.'
     }
+  }
+
+  /**
+   * Dừng cuộc gọi theo thao tác chủ động của người dùng (không bật nút Tiếp tục phiên)
+   */
+  const stopSession = () => {
+    endSession(null)
   }
 
   /**
@@ -1053,14 +1065,14 @@ export function useTripVoice() {
     stopVisualizerLoop()
 
     if (localStream) {
-      localStream.getTracks().forEach(t => {
-        try { t.stop() } catch (_) {}
+      localStream.getTracks().forEach((t) => {
+        try { t.stop() } catch { /* noop */ }
       })
       localStream = null
     }
 
     if (audioContext && audioContext.state !== 'closed') {
-      try { audioContext.close() } catch (_) {}
+      try { audioContext.close() } catch { /* noop */ }
       audioContext = null
     }
 
@@ -1078,55 +1090,46 @@ export function useTripVoice() {
   const toggleMute = () => {
     if (!localStream) return
     isMuted.value = !isMuted.value
-    localStream.getAudioTracks().forEach(track => {
+    localStream.getAudioTracks().forEach((track) => {
       track.enabled = !isMuted.value
     })
     statusMessage.value = isMuted.value ? 'Đã tắt tiếng micro 🔇' : 'Đã bật lại micro 🎙️'
   }
 
   /**
-   * Gửi thông tin cập nhật thủ công từ biểu mẫu sang OpenAI Live
+   * Gửi thông tin người dùng vừa tự sửa tay + danh sách missingFields mới sang OpenAI Realtime
+   * theo chuẩn conversation.item.create
    */
-  const sendManualUpdate = (changes: Record<string, string>) => {
+  const sendManualUpdate = (changes: Record<string, string>, missingFields?: string[]) => {
     if (!isConnected.value || !dc || dc.readyState !== 'open') return
 
-    try {
-      dc.send(JSON.stringify({
-        type: 'session.instructions.append',
-        event_id: 'manual_' + Date.now(),
-        content: 'Khách vừa tự sửa biểu mẫu, dùng các trường sau làm thông tin mới nhất: ' + JSON.stringify(changes) + '. Không hỏi lại các trường này.'
-      }))
-    } catch (error: any) {
-      console.warn('[useTripVoice] Không thể gửi cập nhật biểu mẫu sang Live:', error?.message)
+    const parts = [
+      `[Cập nhật biểu mẫu từ khách]: Khách vừa tự sửa trên màn hình: ${JSON.stringify(changes)}.`,
+      'Hãy dùng giá trị mới nhất này và không hỏi lại các trường khách đã nhập.'
+    ]
+
+    if (missingFields !== undefined) {
+      parts.push(
+        missingFields.length > 0
+          ? `Các trường còn thiếu theo thứ tự ưu tiên hiện tại: ${missingFields.join(', ')}.`
+          : 'Biểu mẫu hiện đã đủ các trường chính.'
+      )
     }
-  }
 
-  /**
-   * Chỉ dùng khi người dùng CHỦ ĐỘNG chọn chế độ Demo (không tự động fallback).
-   */
-  const startDemoSession = () => {
-    clearVoiceError()
-    mode.value = 'demo'
-    statusMessage.value = 'Đang khởi động Trip Voice Demo (Web Speech API)...'
-    startBrowserSpeech()
-  }
-
-  /**
-   * Chạy kịch bản mẫu nhanh (Quick Scenario Test)
-   */
-  const playScenario = (scenarioId: string) => {
-    const sc = VOICE_SCENARIOS[scenarioId]
-    if (!sc) return
-
-    statusMessage.value = `Đang chạy kịch bản mẫu ${scenarioId}: ${sc.title}...`
-    userTranscript.value = sc.guest
-    assistantTranscript.value = sc.trip
-
-    // Kích hoạt callback đồng bộ form
-    emitSpeechDelta(sc.guest)
-
-    // Phát giọng nói tiếng Việt cho trợ lý Trip
-    speakTrip(sc.trip)
+    sendDataChannelEvent({
+      type: 'conversation.item.create',
+      event_id: 'manual_' + Date.now(),
+      item: {
+        type: 'message',
+        role: 'user',
+        content: [
+          {
+            type: 'input_text',
+            text: parts.join(' ')
+          }
+        ]
+      }
+    })
   }
 
   onMounted(() => {
@@ -1155,24 +1158,28 @@ export function useTripVoice() {
     statusMessage,
     voiceError,
     voiceErrorKind,
+    canResumeSession,
+    sessionEndedReason,
     clearVoiceError,
 
-    // Dữ liệu lời nói & Visualizer
+    // Dữ liệu lời nói, Visualizer & Handoff
     userTranscript,
     assistantTranscript,
     audioLevel,
     waveformData,
     speakerMode,
     isTtsPlaying,
+    cskhHandoffEvent,
 
     // Hành động
     startSession,
-    startDemoSession,
+    resumeSession,
     stopSession,
     toggleMute,
     sendManualUpdate,
     speakTrip,
-    playScenario,
-    onSpeechDelta
+    onSpeechDelta,
+    setToolHandler,
+    setResumeContextProvider
   }
 }

@@ -1,10 +1,11 @@
 import { calculatePartnerOrder } from '../../utils/partner-api'
 import { normalizeCityName, normalizeWardName, sanitizeBookingFields } from '../../utils/address-normalizer'
+import { resolveLocation } from '../../utils/location-matcher'
 
 export default defineEventHandler(async (event) => {
   const body = (await readBody(event)) || {}
 
-  // Chuẩn hóa và làm sạch dữ liệu đầu vào
+  // Chuẩn hóa và làm sạch dữ liệu đầu vào (không tự điền địa chỉ mặc định)
   const sanitized = sanitizeBookingFields({
     pickupArea: body.pickupArea || body.departure_city,
     pickupWard: body.pickupWard || body.departure_district || body.departure_dictrict,
@@ -17,16 +18,63 @@ export default defineEventHandler(async (event) => {
     car: body.car
   })
 
-  const depCity = normalizeCityName(sanitized.pickupArea) || 'TP Hồ Chí Minh'
-  const depDistrict = normalizeWardName(sanitized.pickupWard) || 'Phường Bàn Cờ'
+  let depCity = normalizeCityName(sanitized.pickupArea)
+  let depDistrict = normalizeWardName(sanitized.pickupWard)
   const depAddress = sanitized.pickupDetail || 'LH'
 
-  const destCity = normalizeCityName(sanitized.dropoffArea) || 'TP Hồ Chí Minh'
-  const destDistrict = normalizeWardName(sanitized.dropoffWard) || 'Phường Vũng Tàu'
+  let destCity = normalizeCityName(sanitized.dropoffArea)
+  let destDistrict = normalizeWardName(sanitized.dropoffWard)
   const destAddress = sanitized.dropoffDetail || 'LH'
 
+  // Thử đối chiếu với catalog thật nếu thiếu hoặc là địa danh alias (vd Vũng Tàu)
+  if ((!depCity || !depDistrict) && (sanitized.pickupArea || sanitized.pickupWard)) {
+    try {
+      const resolvedPickup = await resolveLocation({
+        role: 'pickup',
+        cityQuery: sanitized.pickupArea,
+        wardQuery: sanitized.pickupWard,
+        detail: depAddress
+      })
+      if (resolvedPickup.matched && resolvedPickup.resolvedCity && resolvedPickup.resolvedWard) {
+        depCity = resolvedPickup.resolvedCity
+        depDistrict = resolvedPickup.resolvedWard
+      }
+    } catch {
+      // Giữ nguyên kiểm tra thiếu địa chỉ bên dưới nếu không tải được catalog
+    }
+  }
+
+  if ((!destCity || !destDistrict) && (sanitized.dropoffArea || sanitized.dropoffWard)) {
+    try {
+      const resolvedDropoff = await resolveLocation({
+        role: 'dropoff',
+        cityQuery: sanitized.dropoffArea,
+        wardQuery: sanitized.dropoffWard,
+        detail: destAddress
+      })
+      if (resolvedDropoff.matched && resolvedDropoff.resolvedCity && resolvedDropoff.resolvedWard) {
+        destCity = resolvedDropoff.resolvedCity
+        destDistrict = resolvedDropoff.resolvedWard
+      }
+    } catch {
+      // Giữ nguyên kiểm tra thiếu địa chỉ bên dưới nếu không tải được catalog
+    }
+  }
+
+  if (!depCity || !depDistrict || !destCity || !destDistrict) {
+    const errorMsg = 'Thiếu thông tin tỉnh/thành phố hoặc phường/xã của điểm đón và điểm đến để tính giá.'
+    throw createError({
+      statusCode: 400,
+      statusMessage: errorMsg,
+      data: {
+        supported: false,
+        error: errorMsg
+      }
+    })
+  }
+
   // Xác định id_service theo loại xe
-  const is7Seats = (body.car && body.car.includes('7')) || body.service_id === '66947cea17482239472b88e8' || body.id_service === '66947cea17482239472b88e8'
+  const is7Seats = (sanitized.car && sanitized.car.includes('7')) || body.service_id === '66947cea17482239472b88e8' || body.id_service === '66947cea17482239472b88e8'
   const serviceId = is7Seats ? '66947cea17482239472b88e8' : (body.service_id || body.id_service || '66947d0917482239472b9807')
 
   // Xác định thời gian đón
@@ -55,29 +103,30 @@ export default defineEventHandler(async (event) => {
     })
 
     return {
-      distance: result.distance || 99,
-      duration: result.duration || 150,
-      price: result.price_guest_after || result.price || (is7Seats ? 850000 : 750000),
-      original_price: result.price_guest || result.original_price || (is7Seats ? 850000 : 750000),
-      discount_price: result.price_guest_after || result.price || (is7Seats ? 850000 : 750000),
-      service_id: serviceId,
-      service_name: is7Seats ? 'Bao chuyến 7 chỗ (1 chiều)' : 'Bao chuyến 5 chỗ (1 chiều)',
-      car_type: is7Seats ? '7 chỗ' : '5 chỗ',
+      supported: true,
+      distance: result.distance,
+      duration: result.duration,
+      price: result.price_guest_after || result.price,
+      original_price: result.price_guest || result.original_price,
+      discount_price: result.price_guest_after || result.price,
+      service_id: result.service_id,
+      service_name: result.service_name,
+      car_type: result.car_type,
       previews: result.previews || []
     }
-  } catch (error: any) {
-    console.warn('[CalculateAPI] Error calculating price, using fallback estimation:', error.message)
-    const fallbackPrice = is7Seats ? 850000 : 750000
-    return {
-      distance: 99,
-      duration: 150,
-      price: fallbackPrice,
-      original_price: fallbackPrice,
-      discount_price: fallbackPrice,
-      service_id: serviceId,
-      service_name: is7Seats ? 'Bao chuyến 7 chỗ (1 chiều)' : 'Bao chuyến 5 chỗ (1 chiều)',
-      car_type: is7Seats ? '7 chỗ' : '5 chỗ',
-      previews: []
-    }
+  } catch (error: unknown) {
+    const errObj = error as { statusCode?: number, status?: number, statusMessage?: string, message?: string }
+    const message = errObj?.statusMessage || errObj?.message || 'Hệ thống đối tác Happy Trip không tính được giá cho lộ trình này.'
+    console.warn('[CalculateAPI] Partner API calculation failed:', message)
+    const rawStatus = errObj?.statusCode || errObj?.status
+    const statusCode = rawStatus && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 502
+    throw createError({
+      statusCode,
+      statusMessage: message,
+      data: {
+        supported: false,
+        error: message
+      }
+    })
   }
 })

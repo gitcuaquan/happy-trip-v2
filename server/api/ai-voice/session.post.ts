@@ -1,30 +1,38 @@
 import OpenAI from 'openai'
-import { getLiveSystemPrompt } from '../../utils/trip-prompt'
-
-const recentStarts: number[] = []
-const WINDOW_MS = 60 * 60 * 1000 // 1 giờ
-const COOLDOWN_MS = 10 * 1000 // 10 giây
-const MAX_STARTS = 20
+import {
+  getLiveBackendPrompt,
+  getLiveBookingTools,
+  getLiveSystemPrompt
+} from '../../utils/trip-prompt'
+import { getSupportedCityNames } from '../../utils/location-matcher'
+// Tạm bỏ rate-limit theo IP để thuận tiện test
+// import { createIpRateLimiter, resolveClientIp } from '../../utils/rate-limit'
+//
+// const checkSessionRateLimit = createIpRateLimiter({
+//   windowMs: 60 * 60 * 1000, // 1 giờ
+//   maxRequests: 20,
+//   cooldownMs: 10 * 1000 // 10 giây
+// })
 
 export default defineEventHandler(async (event) => {
   const config = useRuntimeConfig(event)
   const apiKey = (config.openaiApiKey || process.env.NUXT_OPENAI_API_KEY || '').trim()
 
-  // 1. Nếu chưa có OpenAI API Key -> Trả về JSON báo chế độ Demo mượt mà không crash
+  // 1. Không chạy chế độ Demo: thiếu OpenAI API Key -> trả lỗi 503 rõ ràng
   if (!apiKey || apiKey.length < 5) {
-    return {
-      demo: true,
-      message: 'Chưa có NUXT_OPENAI_API_KEY trên server. Kích hoạt chế độ Demo nhận diện giọng nói qua trình duyệt (Web Speech API).'
-    }
+    throw createError({
+      statusCode: 503,
+      statusMessage: 'Hệ thống AI Voice chưa được cấu hình OpenAI API Key'
+    })
   }
 
-  // 2. Đọc SDP offer từ client (hỗ trợ cả text/plain, application/sdp và application/json)
-  let sdpOffer = ''
+  // 2. Đọc SDP offer từ client (hỗ trợ text/plain, application/sdp và application/json)
+  let sdpOffer: string
   const contentType = getHeader(event, 'content-type') || ''
 
   if (contentType.includes('application/json')) {
     const body = await readBody(event)
-    sdpOffer = typeof body === 'object' ? (body?.sdp || '') : String(body || '')
+    sdpOffer = typeof body === 'object' && body !== null ? String((body as Record<string, unknown>).sdp || '') : String(body || '')
   } else {
     sdpOffer = (await readRawBody(event, 'utf-8')) || ''
   }
@@ -36,39 +44,45 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  // 3. Rate limiting và Cooldown
-  const now = Date.now()
-  while (recentStarts.length && (recentStarts[0] ?? 0) < now - WINDOW_MS) {
-    recentStarts.shift()
-  }
-  const lastStart = recentStarts.length > 0 ? recentStarts[recentStarts.length - 1] : undefined
-  if (
-    recentStarts.length >= MAX_STARTS ||
-    (lastStart !== undefined && now - lastStart < COOLDOWN_MS)
-  ) {
-    throw createError({
-      statusCode: 429,
-      statusMessage: 'Hệ thống đang giới hạn số lần kết nối Realtime. Quý khách vui lòng thử lại sau giây lát.'
-    })
-  }
-  recentStarts.push(now)
+  // 3. Tạm bỏ rate limiting và Cooldown theo IP để thuận tiện test
+  // const clientIp = resolveClientIp(event)
+  // const limitResult = checkSessionRateLimit(clientIp)
+  // if (!limitResult.allowed) {
+  //   if (limitResult.retryAfterSeconds) {
+  //     setHeader(event, 'Retry-After', limitResult.retryAfterSeconds)
+  //   }
+  //   throw createError({
+  //     statusCode: 429,
+  //     statusMessage: 'Hệ thống đang giới hạn số lần kết nối Realtime từ địa chỉ IP của bạn. Vui lòng thử lại sau giây lát.'
+  //   })
+  // }
 
-  // 4. Khởi tạo WebRTC session với OpenAI Live API (gpt-live-1)
+  // 4. Nạp danh sách Tỉnh/Thành phố thật từ cache catalog (lỗi tạm thời vẫn mở phiên bình thường)
+  let supportedCities: string[] = []
+  try {
+    supportedCities = await getSupportedCityNames()
+  } catch (catalogErr: unknown) {
+    const msg = catalogErr instanceof Error ? catalogErr.message : String(catalogErr)
+    console.warn('[SessionLiveAPI] Không nạp được danh sách tỉnh/thành khi mở phiên:', msg)
+  }
+
+  // 5. Khởi tạo WebRTC session với OpenAI Live API + Responses Delegation & 6 Tools
   try {
     const client = new OpenAI({ apiKey })
-    const instructions = getLiveSystemPrompt()
 
-    // OpenAI Realtime / Live WebRTC creation
-    const liveClient = (client as any).live
-    if (!liveClient || typeof liveClient.create !== 'function') {
-      throw new Error('OpenAI SDK hiện tại không hỗ trợ endpoint live.create WebRTC')
-    }
-
-    const result = await liveClient.create({
+    const result = await client.live.create({
       session: {
         model: 'gpt-live-1',
         store: false,
-        instructions
+        instructions: getLiveSystemPrompt({ supportedCities }),
+        delegation: {
+          type: 'responses',
+          responses: {
+            model: 'gpt-4.1-mini',
+            instructions: getLiveBackendPrompt({ supportedCities }),
+            tools: getLiveBookingTools()
+          }
+        }
       },
       transport: {
         type: 'webrtc',
@@ -78,7 +92,10 @@ export default defineEventHandler(async (event) => {
 
     const answerSdp = result?.transport?.sdp
     if (!answerSdp) {
-      throw new Error('OpenAI Live API không trả về SDP answer.')
+      throw createError({
+        statusCode: 502,
+        statusMessage: 'OpenAI Live API không trả về SDP answer.'
+      })
     }
 
     const acceptHeader = getHeader(event, 'accept') || ''
@@ -91,12 +108,15 @@ export default defineEventHandler(async (event) => {
 
     setHeader(event, 'Content-Type', 'application/sdp')
     return answerSdp
-  } catch (err: any) {
-    console.error('[SessionLiveAPI] Error connecting to OpenAI Live:', err.message)
-    const statusCode = err.status && err.status >= 400 && err.status < 500 ? err.status : 502
+  } catch (err: unknown) {
+    const errObj = err as { statusCode?: number, status?: number, statusMessage?: string, message?: string }
+    const message = errObj?.statusMessage || errObj?.message || 'Không thể tạo phiên kết nối AI Voice Live với OpenAI.'
+    console.error('[SessionLiveAPI] Error connecting to OpenAI Live:', message)
+    const rawStatus = errObj?.statusCode || errObj?.status
+    const statusCode = rawStatus && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 502
     throw createError({
       statusCode,
-      statusMessage: err.message || 'Không thể tạo phiên kết nối AI Voice Live với OpenAI.'
+      statusMessage: message
     })
   }
 })

@@ -3,7 +3,8 @@ import {
   aiVoiceService,
   type BookingFormFields,
   type AiVoiceCalculateResponse,
-  type AiVoiceCreateOrderResponse
+  type AiVoiceCreateOrderResponse,
+  type AiVoiceResolveLocationPayload
 } from '~/services/ai-voice.service'
 
 export interface VoiceBookingForm {
@@ -22,6 +23,22 @@ export interface VoiceBookingForm {
   customer_phone: string
 }
 
+export interface CskhHandoffEvent {
+  reason: string
+  summary?: string
+  customerName?: string
+  customerPhone?: string
+  requestedAt: string
+}
+
+export type VoiceToolName =
+  | 'list_locations'
+  | 'resolve_location'
+  | 'update_booking_draft'
+  | 'get_booking_state'
+  | 'calculate_trip_fare'
+  | 'request_cskh_handoff'
+
 const DEFAULT_BOOKING_FORM: VoiceBookingForm = {
   pickupArea: '',
   pickupWard: '',
@@ -38,131 +55,74 @@ const DEFAULT_BOOKING_FORM: VoiceBookingForm = {
   customer_phone: ''
 }
 
-const norm = (s: string) =>
-  String(s || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'D')
-    .toLowerCase()
+const PRIORITY_BOOKING_FIELDS: ReadonlyArray<keyof VoiceBookingForm> = [
+  'pickupArea',
+  'pickupWard',
+  'pickupDetail',
+  'dropoffArea',
+  'dropoffWard',
+  'dropoffDetail',
+  'date',
+  'time',
+  'passengers',
+  'car',
+  'customer_name',
+  'customer_phone'
+]
 
-/**
- * Trích xuất Heuristic dự phòng (chạy trên client khi API server bận hoặc demo offline)
- */
-function clientHeuristicExtract(
-  transcript: string,
-  draft: VoiceBookingForm,
-  today: string
-): Partial<VoiceBookingForm> {
-  const tNorm = norm(transcript)
-  const result: Partial<VoiceBookingForm> = {}
+const NEXT_QUESTION_HINTS: Record<string, string> = {
+  pickupArea: 'Hỏi khách đón ở tỉnh/thành phố hoặc khu vực nào (ví dụ TP.HCM).',
+  pickupWard: 'Đã có khu vực đón; hỏi khách đón ở phường/xã nào.',
+  pickupDetail: 'Đã có phường đón; hỏi địa chỉ đón chi tiết (số nhà, tên đường hoặc ghi LH nếu chưa rõ).',
+  dropoffArea: 'Hỏi khách đi đến tỉnh/thành phố hoặc khu vực nào.',
+  dropoffWard: 'Đã có khu vực đến; hỏi điểm đến ở phường/xã nào.',
+  dropoffDetail: 'Đã có phường đến; hỏi địa chỉ trả chi tiết (hoặc ghi LH nếu chưa rõ).',
+  date: 'Hỏi khách dự kiến khởi hành ngày nào.',
+  time: 'Hỏi khách muốn xe đón lúc mấy giờ.',
+  passengers: 'Hỏi đoàn đi mấy người (số người lớn, trẻ em) và hành lý.',
+  car: 'Tư vấn sức chứa và mời khách chọn xe 5 chỗ hoặc 7 chỗ.',
+  customer_name: 'Hỏi họ tên khách hàng để ghi nhận thông tin đặt chuyến.',
+  customer_phone: 'Hỏi số điện thoại liên hệ của khách để xác nhận và nhận mã OTP đặt xe.'
+}
 
-  // 1. Phân tích hành khách
-  const peopleMatch = [
-    ...tNorm.matchAll(
-      /(\d+|mot|hai|ba|bon|nam|sau|bay|tam|chin|muoi)\s*nguoi\s*lon[^\.\?!]{0,50}?(\d+|mot|hai|ba|bon|nam|sau|bay|tam|chin|muoi)\s*tre\s*em/g
-    )
-  ]
-  if (peopleMatch.length) {
-    const last = peopleMatch[peopleMatch.length - 1]
-    if (last && last[1] && last[2]) {
-      const convert = (v: string) =>
-        ({ mot: '1', hai: '2', ba: '3', bon: '4', nam: '5', sau: '6', bay: '7', tam: '8', chin: '9', muoi: '10' }[v] || v)
-      result.passengers = `${convert(last[1])} người lớn, ${convert(last[2])} trẻ em`
-    }
-  } else {
-    const adultsMatch = tNorm.match(/(\d+)\s*nguoi\s*lon/)
-    if (adultsMatch && adultsMatch[1]) {
-      result.passengers = `${adultsMatch[1]} người lớn`
-    } else {
-      const simplePeople = tNorm.match(/(\d+)\s*(?:nguoi|khach)/)
-      if (simplePeople && simplePeople[1]) result.passengers = `${simplePeople[1]} người`
-    }
+function parsePassengerCount(raw: string): number {
+  const clean = raw.trim()
+  if (!clean) return 0
+
+  const matches = [...clean.matchAll(/(\d+)\s*(?:người\s*lớn|trẻ\s*em|người|khách|bé)?/gi)]
+  if (!matches.length) return 0
+
+  // Cộng các nhóm "X người lớn, Y trẻ em"; nếu chỉ có 1 số tổng quát thì lấy số đó
+  const hasBreakdown = /người\s*lớn/i.test(clean) && /trẻ\s*em/i.test(clean)
+  if (hasBreakdown) {
+    return matches.reduce((sum, m) => sum + Number(m[1] || 0), 0)
   }
 
-  // 2. Phân tích loại xe (5 chỗ hoặc 7 chỗ)
-  const carMatch = [...tNorm.matchAll(/(?:chon|lay|di|cho anh|cho em)?\s*(?:xe\s*)?(5|7)\s*cho\b/g)]
-  if (carMatch.length) {
-    const lastCar = carMatch[carMatch.length - 1]
-    if (lastCar && lastCar[1]) {
-      result.car = lastCar[1] + ' chỗ'
-    }
-  }
+  return Number(matches[0]?.[1] || 0)
+}
 
-  // 3. Phân tích ngày (hôm nay, sáng mai, ngày mai)
-  if (/\b(?:sang|chieu|toi)?\s*mai\b/.test(tNorm)) {
-    const d = new Date()
-    d.setDate(d.getDate() + 1)
-    result.date = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Ho_Chi_Minh',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit'
-    }).format(d)
-  } else if (/\bhom nay\b/.test(tNorm)) {
-    result.date = today
-  }
+function buildCapacityWarning(car: string, passengers: string): string | null {
+  const total = parsePassengerCount(passengers)
+  if (!total) return null
 
-  // 4. Phân tích giờ (ví dụ: 7 giờ, 14:00, 7g30)
-  const timeMatch = tNorm.match(/(?:luc|tam|khoang|sang|chieu|toi)?\s*(\d{1,2})\s*(?:gio|g|h)(?:\s*(\d{1,2}))?/)
-  if (timeMatch && timeMatch[1]) {
-    let hour = parseInt(timeMatch[1], 10)
-    const min = timeMatch[2] ? String(parseInt(timeMatch[2], 10)).padStart(2, '0') : '00'
-    const isPM = /\b(?:chiều|tối)\b/i.test(transcript)
-    const isAM = /\b(?:sáng|trưa)\b/i.test(transcript)
-    if (isPM && !isAM && hour < 12) {
-      hour += 12
-    }
-    result.time = `${String(hour).padStart(2, '0')}:${min}`
+  if (total > 6) {
+    return 'Đoàn trên 6 hành khách vượt sức chứa xe 5/7 chỗ — hãy gọi request_cskh_handoff để chuyển bộ phận CSKH tư vấn riêng.'
   }
-
-  // 5. Hành lý
-  const luggageMatch = transcript.match(/(?:mang|co|kem|va)?\s*(\d+\s*vali[^\.,;]*|khong co hanh ly)/i)
-  if (luggageMatch && luggageMatch[1]) {
-    result.notes = luggageMatch[1].trim()
+  if (car.includes('5') && total > 4) {
+    return 'Xe 5 chỗ chỉ chở tối đa 4 khách (trẻ em tính 1 khách); gợi ý khách đổi sang xe 7 chỗ (tối đa 6 khách).'
   }
+  return null
+}
 
-  // 6. Điểm đến (Vũng Tàu, Bà Rịa, ...)
-  if (/\bvung tau\b/.test(tNorm)) {
-    result.dropoffArea = 'Vũng Tàu'
-    result.dropoffWard = 'Phường Vũng Tàu'
-    result.dropoffDetail = draft.dropoffDetail && draft.dropoffDetail !== 'LH' ? draft.dropoffDetail : 'LH'
-  }
-
-  // 7. Điểm đón (Bàn Cờ, Bến Thành, Quận 3, ...)
-  if (/\bban co\b/.test(tNorm)) {
-    result.pickupWard = 'Phường Bàn Cờ'
-    result.pickupArea = 'TP.HCM'
-  } else if (/\bben thanh\b/.test(tNorm)) {
-    result.pickupWard = 'Phường Bến Thành'
-    result.pickupArea = 'TP.HCM'
-  } else if (/\bxuan hoa\b/.test(tNorm)) {
-    result.pickupWard = 'Phường Xuân Hòa'
-    result.pickupArea = 'TP.HCM'
-  } else if (/\bquan 3\b/.test(tNorm)) {
-    if (!result.pickupWard) {
-      result.pickupArea = 'Quận 3 cũ, TP.HCM'
-    }
-  }
-
-  // Địa chỉ chi tiết điểm đón (số nhà, tên đường)
-  const addressMatch = transcript.match(
-    /(?:(?:đón|don)\s+(?:ở\s+|o\s+)?(?:số\s+|so\s+)?|(?:số|so)\s+)(\d+[A-Za-z]?\s+[\p{L}\s]+?)(?:,\s*|\s+(?:phường|phuong)|\s+(?:quận|quan)|\s+đi|\s+di|\s+đến|\s+den|\s+sáng|\s+sang|$)/iu
-  )
-  if (addressMatch && addressMatch[1]) {
-    const detail = addressMatch[1].trim()
-    if (detail && !detail.toLowerCase().includes('vung tau')) {
-      result.pickupDetail = 'Số ' + detail.replace(/^(?:số|so)\s+/i, '')
-    }
-  } else if (result.pickupWard && !result.pickupDetail && !draft.pickupDetail) {
-    result.pickupDetail = 'LH'
-  }
-
-  return result
+function getRealFarePrice(result: AiVoiceCalculateResponse | null): number {
+  if (!result || result.supported === false) return 0
+  const raw = result.price || result.discount_price || result.original_price || 0
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0
 }
 
 export function useVoiceBookingSync(options?: {
   onManualFieldChange?: (changes: Record<string, string>) => void
+  onCskhHandoff?: (event: CskhHandoffEvent) => void
 }) {
   // Dữ liệu biểu mẫu
   const bookingForm = reactive<VoiceBookingForm>({ ...DEFAULT_BOOKING_FORM })
@@ -170,18 +130,19 @@ export function useVoiceBookingSync(options?: {
   // Danh sách các trường người dùng tự sửa bằng tay (bảo vệ không bị AI ghi đè)
   const manualFields = reactive(new Set<keyof VoiceBookingForm>())
 
-  // Trạng thái đồng bộ
+  // Trạng thái đồng bộ & tính cước
   const syncStatus = ref<'idle' | 'syncing' | 'synced' | 'calculating' | 'calculated' | 'error'>('idle')
   const syncMessage = ref('')
-
-  // Trạng thái tính cước
   const calculationResult = ref<AiVoiceCalculateResponse | null>(null)
   const isCalculating = ref(false)
   const calculateError = ref<string | null>(null)
+  const cskhHandoff = ref<CskhHandoffEvent | null>(null)
 
-  // Transcript tracking
+  // Transcript tracking + sequence guards chống race condition
   let accumulatedTranscript = ''
   let lastSyncedTranscript = ''
+  let extractSeq = 0
+  let calcSeq = 0
   let syncDebounceTimer: ReturnType<typeof setTimeout> | null = null
   let calcDebounceTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -190,91 +151,91 @@ export function useVoiceBookingSync(options?: {
   const CALC_DEBOUNCE_MS = 700
 
   /**
-   * Kiểm tra điều kiện đủ thông tin để tính cước
-   * Yêu cầu đủ địa chỉ 2 đầu: thành phố/tỉnh + phường/xã + địa chỉ chi tiết
+   * Danh sách trường còn thiếu theo thứ tự ưu tiên hỏi từng lượt
+   */
+  const missingFields = computed<Array<keyof VoiceBookingForm>>(() =>
+    PRIORITY_BOOKING_FIELDS.filter(key => !bookingForm[key]?.trim())
+  )
+
+  /**
+   * Gợi ý câu hỏi kế tiếp tự nhiên cho AI dựa trên trường thiếu đầu tiên
+   */
+  const nextQuestionHint = computed(() => {
+    const firstMissing = missingFields.value[0]
+    if (!firstMissing) {
+      return getRealFarePrice(calculationResult.value) > 0
+        ? 'Đã đủ thông tin và có báo giá; mời khách kiểm tra biểu mẫu và xác nhận đặt chuyến.'
+        : 'Đã đủ thông tin; hãy gọi calculate_trip_fare để lấy giá cước thật trước khi báo khách.'
+    }
+    return NEXT_QUESTION_HINTS[firstMissing] || `Hỏi khách bổ sung thông tin ${firstMissing}.`
+  })
+
+  const capacityWarning = computed(() => buildCapacityWarning(bookingForm.car, bookingForm.passengers))
+
+  /**
+   * Đủ địa chỉ 2 đầu (Area + Ward) và loại xe để gọi tính cước thật
    */
   const isReadyToCalculate = computed(() => {
-    const hasPickup = Boolean(
-      bookingForm.pickupArea && bookingForm.pickupWard && bookingForm.pickupDetail
-    )
-    const hasDropoff = Boolean(
-      bookingForm.dropoffArea && bookingForm.dropoffWard && bookingForm.dropoffDetail
-    )
-    return hasPickup && hasDropoff
+    const hasPickup = Boolean(bookingForm.pickupArea.trim() && bookingForm.pickupWard.trim())
+    const hasDropoff = Boolean(bookingForm.dropoffArea.trim() && bookingForm.dropoffWard.trim())
+    return hasPickup && hasDropoff && Boolean(bookingForm.car.trim())
   })
 
   /**
-   * Kiểm tra điều kiện hoàn tất để đặt đơn
+   * Điều kiện hoàn tất để đặt đơn — bắt buộc có giá cước thật từ hệ thống
    */
   const isReadyToBook = computed(() => {
     return (
-      Boolean(bookingForm.pickupArea || bookingForm.pickupWard) &&
-      Boolean(bookingForm.dropoffArea || bookingForm.dropoffWard) &&
-      Boolean(bookingForm.car) &&
-      Boolean(bookingForm.customer_phone?.trim())
+      Boolean(bookingForm.pickupArea.trim() && bookingForm.pickupWard.trim())
+      && Boolean(bookingForm.dropoffArea.trim() && bookingForm.dropoffWard.trim())
+      && Boolean(bookingForm.car.trim())
+      && Boolean(bookingForm.customer_phone?.trim())
+      && getRealFarePrice(calculationResult.value) > 0
     )
   })
 
   /**
-   * Định dạng giá cước hiển thị tiếng Việt (ví dụ: 900.000 đ)
+   * Định dạng giá cước thật (tuyệt đối không tự bịa giá ước tính khi lỗi/chưa tính)
    */
   const formattedPrice = computed(() => {
-    if (!calculationResult.value) {
-      if (bookingForm.car === '7 chỗ') return '1.100.000 đ (ước tính)'
-      if (bookingForm.car === '5 chỗ') return '900.000 đ (ước tính)'
-      return 'Chờ chọn xe'
-    }
-
-    const price = calculationResult.value.price || calculationResult.value.discount_price || calculationResult.value.original_price
-    if (price && price > 0) {
+    if (calculateError.value) return 'Chưa tính được giá'
+    const price = getRealFarePrice(calculationResult.value)
+    if (price > 0) {
       return new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(price)
     }
-
-    if (bookingForm.car === '7 chỗ') return '1.100.000 đ (ước tính)'
-    if (bookingForm.car === '5 chỗ') return '900.000 đ (ước tính)'
-    return 'Chờ báo giá'
+    return isCalculating.value ? 'Đang tính giá...' : 'Chờ báo giá'
   })
 
   /**
-   * Định dạng khoảng cách hiển thị (ví dụ: 105 km)
+   * Định dạng khoảng cách thật từ API
    */
   const formattedDistance = computed(() => {
-    if (!calculationResult.value?.distance) return 'Khoảng 105 km'
-    return `${calculationResult.value.distance} km`
+    const distance = calculationResult.value?.distance
+    if (!distance || !Number.isFinite(distance) || distance <= 0) return '—'
+    return `${distance} km`
+  })
+
+  const fareQuote = computed(() => {
+    const price = getRealFarePrice(calculationResult.value)
+    if (!calculationResult.value || price <= 0) return null
+    return {
+      price,
+      originalPrice: calculationResult.value.original_price ?? price,
+      discountPrice: calculationResult.value.discount_price ?? price,
+      distance: calculationResult.value.distance ?? null,
+      duration: calculationResult.value.duration ?? null,
+      carType: calculationResult.value.car_type || bookingForm.car,
+      serviceName: calculationResult.value.service_name || null,
+      formattedPrice: formattedPrice.value
+    }
   })
 
   /**
-   * Áp dụng dữ liệu trích xuất từ AI hoặc Heuristic vào biểu mẫu (bảo vệ trường sửa tay)
+   * Merge từng phần (partial update): chỉ cập nhật các trường mới khác rỗng,
+   * giữ nguyên dữ liệu đã thu thập từ các lượt trước và bảo vệ manualFields.
    */
-  const applyExtractedFields = (fields: Partial<BookingFormFields>) => {
-    if (!fields || typeof fields !== 'object') return
-
-    const today = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Ho_Chi_Minh',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit'
-    }).format(new Date())
-
-    const proposed: Partial<Record<keyof VoiceBookingForm, string>> = { ...fields }
-
-    // Bảo vệ logic đón/đến Vũng Tàu
-    const dropAreaNorm = norm(proposed.dropoffArea || bookingForm.dropoffArea)
-    const isVungTau = /\bvung tau\b/.test(dropAreaNorm)
-    const pickupWardNorm = norm(proposed.pickupWard || bookingForm.pickupWard)
-    const dropWardNorm = norm(proposed.dropoffWard || '')
-
-    const wrongDestWard = dropWardNorm === pickupWardNorm && Boolean(pickupWardNorm)
-    const isHcmWardInDest = /\b(ban co|ben thanh|xuan hoa|nhieu loc)\b/.test(dropWardNorm)
-
-    if (isVungTau && (wrongDestWard || isHcmWardInDest || !proposed.dropoffWard)) {
-      proposed.dropoffWard = 'Phường Vũng Tàu'
-      if (!proposed.dropoffDetail || proposed.dropoffDetail === 'LH') {
-        proposed.dropoffDetail = 'LH'
-      }
-    }
-
-    let hasChanged = false
+  const applyExtractedFields = (fields: Partial<BookingFormFields>, includeContact = false) => {
+    if (!fields || typeof fields !== 'object') return false
 
     const keys: Array<keyof VoiceBookingForm> = [
       'pickupArea',
@@ -287,64 +248,81 @@ export function useVoiceBookingSync(options?: {
       'time',
       'car',
       'passengers',
-      'notes'
+      'notes',
+      ...(includeContact ? ['customer_name', 'customer_phone'] as const : [])
     ]
 
+    let hasChanged = false
+    let routeOrCarChanged = false
+    const routeOrCarKeys = new Set<keyof VoiceBookingForm>([
+      'pickupArea',
+      'pickupWard',
+      'pickupDetail',
+      'dropoffArea',
+      'dropoffWard',
+      'dropoffDetail',
+      'car'
+    ])
+
     for (const key of keys) {
-      // Nếu khách đã tự sửa trường này bằng tay -> không ghi đè
       if (manualFields.has(key)) continue
 
-      const newVal = proposed[key]
-      if (typeof newVal === 'string' && newVal.trim() !== '' && newVal !== bookingForm[key]) {
+      const newVal = fields[key]
+      if (typeof newVal === 'string' && newVal.trim() !== '' && newVal.trim() !== bookingForm[key]) {
         bookingForm[key] = newVal.trim()
         hasChanged = true
+        if (routeOrCarKeys.has(key)) routeOrCarChanged = true
       }
+    }
+
+    if (routeOrCarChanged) {
+      calculationResult.value = null
+      calculateError.value = null
     }
 
     if (hasChanged) {
       syncStatus.value = 'synced'
-      syncMessage.value = '✓ Đã đồng bộ thông tin từ lời nói'
-      triggerAutoCalculate()
+      syncMessage.value = '✓ Đã đồng bộ thông tin chuyến đi'
+      if (isReadyToCalculate.value) {
+        triggerAutoCalculate()
+      }
     }
+
+    return hasChanged
   }
 
   /**
-   * Gọi API trích xuất thông tin từ đoạn hội thoại
+   * Gọi API trích xuất thông tin từ đoạn hội thoại (chống race condition bằng sequence counter)
    */
   const extractFromTranscript = async (transcriptText: string) => {
     if (!transcriptText || transcriptText.trim().length < MIN_TRANSCRIPT_LENGTH) return
     if (transcriptText === lastSyncedTranscript) return
 
     lastSyncedTranscript = transcriptText
+    const currentSeq = ++extractSeq
     syncStatus.value = 'syncing'
     syncMessage.value = 'AI đang phân tích lời nói...'
 
-    const today = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Ho_Chi_Minh',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit'
-    }).format(new Date())
-
     try {
-      // 1. Thử gọi API Nitro /api/ai-voice/extract
       const res = await aiVoiceService.extract({
         transcript: transcriptText,
         draft: { ...bookingForm }
       })
 
+      if (currentSeq !== extractSeq) return
+
       if (res?.fields) {
-        applyExtractedFields(res.fields)
+        applyExtractedFields(res.fields, true)
       } else {
-        // Fallback Heuristic
-        const fallbackFields = clientHeuristicExtract(transcriptText, bookingForm, today)
-        applyExtractedFields(fallbackFields)
+        syncStatus.value = 'idle'
+        syncMessage.value = ''
       }
-    } catch (err: any) {
-      console.warn('[useVoiceBookingSync] Extract API lỗi, sử dụng Client Heuristic:', err?.message)
-      // Khi API server chưa sẵn sàng hoặc lỗi -> dùng Client Heuristic cực kỳ tin cậy
-      const fallbackFields = clientHeuristicExtract(transcriptText, bookingForm, today)
-      applyExtractedFields(fallbackFields)
+    } catch (err: unknown) {
+      if (currentSeq !== extractSeq) return
+      const message = err instanceof Error ? err.message : 'Không thể phân tích thông tin từ lời nói'
+      console.warn('[useVoiceBookingSync] Extract API lỗi:', message)
+      syncStatus.value = 'error'
+      syncMessage.value = message
     }
   }
 
@@ -362,16 +340,16 @@ export function useVoiceBookingSync(options?: {
     }
 
     if (immediate) {
-      extractFromTranscript(accumulatedTranscript)
+      void extractFromTranscript(accumulatedTranscript)
     } else {
       syncDebounceTimer = setTimeout(() => {
-        extractFromTranscript(accumulatedTranscript)
+        void extractFromTranscript(accumulatedTranscript)
       }, SYNC_DEBOUNCE_MS)
     }
   }
 
   /**
-   * Tự động gọi API tính cước khi đủ thông tin lộ trình
+   * Tự động gọi API tính cước khi đủ thông tin 2 đầu và loại xe
    */
   const triggerAutoCalculate = () => {
     if (!isReadyToCalculate.value) return
@@ -387,11 +365,17 @@ export function useVoiceBookingSync(options?: {
   }
 
   /**
-   * Tính cước chuyến đi
+   * Tính cước chuyến đi từ API thật — lỗi hoặc không hỗ trợ thì giữ calculationResult = null
    */
-  const calculateFare = async () => {
-    if (!isReadyToCalculate.value) return
+  const calculateFare = async (): Promise<AiVoiceCalculateResponse | null> => {
+    if (!isReadyToCalculate.value) return null
 
+    if (calcDebounceTimer) {
+      clearTimeout(calcDebounceTimer)
+      calcDebounceTimer = null
+    }
+
+    const currentSeq = ++calcSeq
     isCalculating.value = true
     calculateError.value = null
     syncStatus.value = 'calculating'
@@ -399,37 +383,175 @@ export function useVoiceBookingSync(options?: {
 
     try {
       const payload = {
-        pickupArea: bookingForm.pickupArea || 'TP.HCM',
-        pickupWard: bookingForm.pickupWard || '',
-        pickupDetail: bookingForm.pickupDetail || '',
-        dropoffArea: bookingForm.dropoffArea || 'Vũng Tàu',
-        dropoffWard: bookingForm.dropoffWard || '',
-        dropoffDetail: bookingForm.dropoffDetail || '',
+        pickupArea: bookingForm.pickupArea,
+        pickupWard: bookingForm.pickupWard,
+        pickupDetail: bookingForm.pickupDetail || 'LH',
+        dropoffArea: bookingForm.dropoffArea,
+        dropoffWard: bookingForm.dropoffWard,
+        dropoffDetail: bookingForm.dropoffDetail || 'LH',
         date: bookingForm.date || '',
         time: bookingForm.time || '',
-        car: bookingForm.car || '5 chỗ'
+        car: bookingForm.car
       }
 
       const res = await aiVoiceService.calculate(payload)
+      if (currentSeq !== calcSeq) return null
+
+      const validPrice = getRealFarePrice(res)
+      if (res?.supported === false || validPrice <= 0) {
+        calculationResult.value = null
+        calculateError.value = res?.message || res?.error || 'Tuyến đường hoặc loại xe này chưa hỗ trợ báo giá tự động.'
+        syncStatus.value = 'error'
+        syncMessage.value = calculateError.value
+        return null
+      }
+
       calculationResult.value = res
+      calculateError.value = null
       syncStatus.value = 'calculated'
       syncMessage.value = '✓ Đã cập nhật giá cước lộ trình'
-    } catch (err: any) {
-      console.warn('[useVoiceBookingSync] Lỗi tính cước:', err)
-      calculateError.value = err?.message || 'Chưa tính được cước tự động'
-      // Ước tính cước mặc định cho tuyến TP.HCM - Vũng Tàu
-      const is7Seats = bookingForm.car === '7 chỗ'
-      calculationResult.value = {
-        distance: 105,
-        duration: 120,
-        price: is7Seats ? 1100000 : 900000,
-        original_price: is7Seats ? 1200000 : 1000000,
-        car_type: is7Seats ? '7 chỗ' : '5 chỗ'
-      }
-      syncStatus.value = 'calculated'
-      syncMessage.value = '✓ Giá cước ước tính tuyến đường'
+      return res
+    } catch (err: unknown) {
+      if (currentSeq !== calcSeq) return null
+      const detail = err as { data?: { message?: string }, statusMessage?: string, message?: string }
+      const message = detail?.data?.message || detail?.statusMessage || detail?.message || 'Chưa tính được cước từ hệ thống'
+      console.warn('[useVoiceBookingSync] Lỗi tính cước:', message)
+      calculationResult.value = null
+      calculateError.value = message
+      syncStatus.value = 'error'
+      syncMessage.value = message
+      return null
     } finally {
-      isCalculating.value = false
+      if (currentSeq === calcSeq) {
+        isCalculating.value = false
+      }
+    }
+  }
+
+  /**
+   * Thực thi 6 tool gọi từ OpenAI Realtime DataChannel
+   */
+  const handleToolCall = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    switch (name as VoiceToolName) {
+      case 'list_locations': {
+        try {
+          const res = await aiVoiceService.listLocations({
+            city: typeof args.city === 'string' ? args.city : undefined,
+            query: typeof args.query === 'string' ? args.query : undefined
+          })
+          return { ok: true, ...res }
+        } catch (err: unknown) {
+          const detail = err as { data?: { message?: string }, statusMessage?: string, message?: string }
+          return {
+            ok: false,
+            error: detail?.data?.message || detail?.statusMessage || detail?.message || 'Không lấy được danh sách địa điểm.'
+          }
+        }
+      }
+
+      case 'resolve_location': {
+        try {
+          const payload = args as AiVoiceResolveLocationPayload
+          const res = await aiVoiceService.resolveLocation(payload)
+          return { ok: true, ...res }
+        } catch (err: unknown) {
+          const detail = err as { data?: { message?: string }, statusMessage?: string, message?: string }
+          return {
+            ok: false,
+            supported: false,
+            error: detail?.data?.message || detail?.statusMessage || detail?.message || 'Không tra cứu được địa điểm.'
+          }
+        }
+      }
+
+      case 'update_booking_draft': {
+        const incoming = (args.fields && typeof args.fields === 'object'
+          ? args.fields
+          : args) as Partial<BookingFormFields>
+
+        const updated = applyExtractedFields(incoming, true)
+        return {
+          ok: true,
+          updated,
+          currentForm: { ...bookingForm },
+          missingFields: missingFields.value,
+          nextQuestionHint: nextQuestionHint.value,
+          capacityWarning: capacityWarning.value,
+          readyToCalculate: isReadyToCalculate.value,
+          fareQuote: fareQuote.value,
+          manualFields: [...manualFields]
+        }
+      }
+
+      case 'get_booking_state': {
+        return {
+          ok: true,
+          currentForm: { ...bookingForm },
+          missingFields: missingFields.value,
+          nextQuestionHint: nextQuestionHint.value,
+          capacityWarning: capacityWarning.value,
+          readyToCalculate: isReadyToCalculate.value,
+          fareQuote: fareQuote.value,
+          calculateError: calculateError.value
+        }
+      }
+
+      case 'calculate_trip_fare': {
+        if (args && typeof args === 'object') {
+          applyExtractedFields(args as Partial<BookingFormFields>)
+        }
+
+        if (!isReadyToCalculate.value) {
+          return {
+            ok: false,
+            readyToCalculate: false,
+            missingFields: missingFields.value,
+            nextQuestionHint: nextQuestionHint.value,
+            error: 'Chưa đủ điểm đón, điểm đến (tỉnh/thành + phường/xã) và loại xe để tính cước.'
+          }
+        }
+
+        const result = await calculateFare()
+        if (!result) {
+          return {
+            ok: false,
+            supported: false,
+            fareQuote: null,
+            error: calculateError.value || 'Không tính được cước cho lộ trình này.'
+          }
+        }
+
+        return {
+          ok: true,
+          supported: true,
+          fareQuote: fareQuote.value
+        }
+      }
+
+      case 'request_cskh_handoff': {
+        const handoff: CskhHandoffEvent = {
+          reason: typeof args.reason === 'string' && args.reason.trim()
+            ? args.reason.trim()
+            : 'Yêu cầu cần nhân viên CSKH tư vấn và báo giá trực tiếp.',
+          summary: typeof args.summary === 'string' ? args.summary.trim() : undefined,
+          customerName: typeof args.customer_name === 'string' ? args.customer_name.trim() : bookingForm.customer_name || undefined,
+          customerPhone: typeof args.customer_phone === 'string' ? args.customer_phone.trim() : bookingForm.customer_phone || undefined,
+          requestedAt: new Date().toISOString()
+        }
+        cskhHandoff.value = handoff
+        options?.onCskhHandoff?.(handoff)
+        return {
+          ok: true,
+          handedOff: true,
+          handoff
+        }
+      }
+
+      default:
+        return {
+          ok: false,
+          error: `Tool không được hỗ trợ: ${name}`
+        }
     }
   }
 
@@ -444,18 +566,26 @@ export function useVoiceBookingSync(options?: {
       options.onManualFieldChange({ [key]: value })
     }
 
-    // Nếu sửa các trường liên quan đến lộ trình hoặc xe -> tính lại cước
-    if (['pickupArea', 'pickupWard', 'dropoffArea', 'dropoffWard', 'car'].includes(key)) {
-      triggerAutoCalculate()
+    if (['pickupArea', 'pickupWard', 'pickupDetail', 'dropoffArea', 'dropoffWard', 'dropoffDetail', 'car'].includes(key)) {
+      calculationResult.value = null
+      calculateError.value = null
+      if (isReadyToCalculate.value) {
+        triggerAutoCalculate()
+      }
     }
   }
 
   /**
-   * Tạo đơn đặt xe chính thức
+   * Tạo đơn đặt xe chính thức (chỉ cho phép khi đã có giá thật từ hệ thống)
    */
   const createBookingOrder = async (): Promise<AiVoiceCreateOrderResponse> => {
     if (!bookingForm.customer_phone?.trim()) {
       throw new Error('Vui lòng nhập số điện thoại để hoàn tất đặt chuyến')
+    }
+
+    const realPrice = getRealFarePrice(calculationResult.value)
+    if (realPrice <= 0) {
+      throw new Error(calculateError.value || 'Chưa có giá cước hợp lệ từ hệ thống. Vui lòng tính giá trước khi đặt chuyến.')
     }
 
     const payload = {
@@ -469,11 +599,11 @@ export function useVoiceBookingSync(options?: {
       dropoffDetail: bookingForm.dropoffDetail,
       date: bookingForm.date,
       time: bookingForm.time,
-      car: bookingForm.car || '5 chỗ',
+      car: bookingForm.car,
       passengers: bookingForm.passengers,
       notes: bookingForm.notes,
-      price: calculationResult.value?.price || (bookingForm.car === '7 chỗ' ? 1100000 : 900000),
-      distance: calculationResult.value?.distance || 105
+      price: realPrice,
+      distance: calculationResult.value?.distance
     }
 
     return await aiVoiceService.createOrder(payload)
@@ -486,6 +616,8 @@ export function useVoiceBookingSync(options?: {
     if (syncDebounceTimer) clearTimeout(syncDebounceTimer)
     if (calcDebounceTimer) clearTimeout(calcDebounceTimer)
 
+    extractSeq++
+    calcSeq++
     accumulatedTranscript = ''
     lastSyncedTranscript = ''
     manualFields.clear()
@@ -494,6 +626,7 @@ export function useVoiceBookingSync(options?: {
     calculationResult.value = null
     isCalculating.value = false
     calculateError.value = null
+    cskhHandoff.value = null
     syncStatus.value = 'idle'
     syncMessage.value = ''
   }
@@ -508,9 +641,20 @@ export function useVoiceBookingSync(options?: {
     }
   )
 
+  const getResumeContext = () => ({
+    bookingForm: { ...bookingForm },
+    missingFields: [...missingFields.value],
+    fareQuote: fareQuote.value
+  })
+
   return {
     bookingForm,
     manualFields,
+    missingFields,
+    nextQuestionHint,
+    capacityWarning,
+    fareQuote,
+    cskhHandoff,
     syncStatus,
     syncMessage,
     calculationResult,
@@ -524,6 +668,8 @@ export function useVoiceBookingSync(options?: {
     applyExtractedFields,
     updateField,
     calculateFare,
+    handleToolCall,
+    getResumeContext,
     createBookingOrder,
     resetForm
   }

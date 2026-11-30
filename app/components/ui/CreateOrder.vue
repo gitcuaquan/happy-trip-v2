@@ -10,7 +10,46 @@
         footer: 'px-1 pb-1 pt-0 border-t-0'
       }"
     >
-      <div>
+      <div class="space-y-4">
+        <!-- Nút đặt xe bằng AI ở đầu form -->
+        <button
+          type="button"
+          class="group flex w-full cursor-pointer items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-2.5 text-left transition-all hover:border-primary/40 hover:bg-primary/10 active:scale-[0.99]"
+          @click="isVoiceModalOpen = true"
+        >
+          <span class="flex min-w-0 items-center gap-2.5">
+            <span class="relative flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-white shadow-xs">
+              <UIcon
+                name="i-lucide-mic"
+                class="size-4"
+              />
+            </span>
+            <span class="min-w-0">
+              <span class="block truncate text-sm font-bold text-slate-900">
+                Đặt xe bằng AI
+              </span>
+              <span class="block truncate text-[11px] text-slate-500">
+                Nói lộ trình tự nhiên, nhận báo giá ngay
+              </span>
+            </span>
+          </span>
+          <span class="inline-flex shrink-0 items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-bold text-primary shadow-xs ring-1 ring-primary/20 transition-transform group-hover:translate-x-0.5">
+            <span>Nói ngay</span>
+            <UIcon
+              name="i-lucide-arrow-right"
+              class="size-3"
+            />
+          </span>
+        </button>
+
+        <div class="relative flex items-center justify-center">
+          <div class="w-full border-t border-slate-200/80" />
+          <span class="whitespace-nowrap bg-white px-2.5 text-[11px] font-medium text-slate-400">
+            hoặc nhập thông tin thủ công
+          </span>
+          <div class="w-full border-t border-slate-200/80" />
+        </div>
+
         <UForm
           :schema="schema"
           :state="order"
@@ -362,6 +401,9 @@ import { orderService } from '~/services/order.service'
 import { useOrderForm } from '~/composables/useOrderForm'
 import { getDefaultRouteEndpoints } from '~/utils/routes'
 import type { SuccessData } from '~/components/ui/order/OrderSuccessModal.vue'
+import { useVoiceModalState } from '~/composables/useTripVoice'
+
+const isVoiceModalOpen = useVoiceModalState()
 
 const { token, getCustomer, isLoggedIn, syncMe } = useAuth()
 const { trackViewPrice, trackBookingStart, trackPurchase } = useGtagEvent()

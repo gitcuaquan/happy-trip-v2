@@ -29,30 +29,60 @@ export function normalizeVietnamese(s: string | null | undefined): string {
     .replace(/\s+/g, ' ')
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function matchesWholeTerm(haystack: string, term: string): boolean {
+  if (!haystack || !term) return false
+  if (haystack === term) return true
+  const pattern = new RegExp(`(?:^|\\s|[,.\\-/])${escapeRegExp(term)}(?:$|\\s|[,.\\-/])`)
+  return pattern.test(haystack)
+}
+
 /**
- * Chuẩn hóa tên thành phố / tỉnh để khớp với catalog hệ thống
+ * Chuẩn hóa tên thành phố / tỉnh khi đã có từ khóa tỉnh/thành rõ ràng.
+ * Không tự điền mặc định khi chuỗi rỗng hoặc mơ hồ.
  */
 export function normalizeCityName(cityName: string | null | undefined): string {
   const norm = normalizeVietnamese(cityName)
   if (!norm) return ''
 
-  if (/\b(hcm|ho chi minh|sai gon|tphcm|tp hcm|quan 3|q3|quan 1|q1)\b/.test(norm)) {
+  if (/\b(hcm|tp hcm|tphcm|ho chi minh|sai gon|vung tau|brvt|ba ria|con dao|binh duong|thu dau mot|di an|thuan an)\b/.test(norm)) {
     return 'TP Hồ Chí Minh'
   }
-  if (/\b(vung tau|brvt|ba ria|vungtau)\b/.test(norm)) {
-    return 'TP Hồ Chí Minh' // Hệ thống catalog đặt Phường Vũng Tàu trong TP Hồ Chí Minh
-  }
-  if (/\b(lam dong|da lat)\b/.test(norm)) {
+  if (/\b(lam dong|da lat|bao loc|binh thuan|phan thiet|mui ne|dak nong|gia nghia)\b/.test(norm)) {
     return 'Tỉnh Lâm Đồng'
   }
-  if (/\b(can tho)\b/.test(norm)) {
+  if (/\b(can tho|soc trang|hau giang)\b/.test(norm)) {
     return 'TP Cần Thơ'
   }
-  if (/\b(tay ninh)\b/.test(norm)) {
+  if (/\b(vinh long|ben tre|tra vinh)\b/.test(norm)) {
+    return 'Tỉnh Vĩnh Long'
+  }
+  if (/\b(tay ninh|long an|tan an)\b/.test(norm)) {
     return 'Tỉnh Tây Ninh'
   }
-  if (/\b(dong nai|bien hoa)\b/.test(norm)) {
+  if (/\b(dong nai|bien hoa|long khanh|binh phuoc|dong xoai)\b/.test(norm)) {
     return 'Tỉnh Đồng Nai'
+  }
+  if (/\b(khanh hoa|nha trang|cam ranh|ninh thuan|phan rang)\b/.test(norm)) {
+    return 'Tỉnh Khánh Hòa'
+  }
+  if (/\b(gia lai|pleiku|binh dinh|quy nhon)\b/.test(norm)) {
+    return 'Tỉnh Gia Lai'
+  }
+  if (/\b(dong thap|cao lanh|sa dec|tien giang|my tho)\b/.test(norm)) {
+    return 'Tỉnh Đồng Tháp'
+  }
+  if (/\b(dak lak|buon ma thuot|phu yen|tuy hoa)\b/.test(norm)) {
+    return 'Tỉnh Đắk Lắk'
+  }
+  if (/\b(ca mau|bac lieu)\b/.test(norm)) {
+    return 'Tỉnh Cà Mau'
+  }
+  if (/\b(an giang|long xuyen|chau doc|kien giang|rach gia|phu quoc)\b/.test(norm)) {
+    return 'Tỉnh An Giang'
   }
 
   return cityName?.trim() || ''
@@ -67,15 +97,17 @@ const KNOWN_WARDS: Record<string, string> = {
   'xuan hoa': 'Phường Xuân Hòa',
   'nhieu loc': 'Phường Nhiêu Lộc',
   'vung tau': 'Phường Vũng Tàu',
+  'tam thang': 'Phường Tam Thắng',
+  'rach dua': 'Phường Rạch Dừa',
+  'phuoc thang': 'Phường Phước Thắng',
   'ba ria': 'Phường Bà Rịa',
+  'sai gon': 'Phường Sài Gòn',
+  'tan dinh': 'Phường Tân Định',
+  'cau ong lanh': 'Phường Cầu Ông Lãnh',
   'an dong': 'Phường An Đông',
   'an lac': 'Phường An Lạc',
   'an phu': 'Phường An Phú',
-  'da kao': 'Phường Đa Kao',
-  'ben nghe': 'Phường Bến Nghé',
-  'thang tam': 'Phường Thắng Tam',
-  'thang nhi': 'Phường Thắng Nhì',
-  'thang nhat': 'Phường Thắng Nhất',
+  'an khanh': 'Phường An Khánh',
   'phuong 1': 'Phường 1',
   'phuong 2': 'Phường 2',
   'phuong 3': 'Phường 3',
@@ -84,33 +116,51 @@ const KNOWN_WARDS: Record<string, string> = {
 }
 
 /**
- * Chuẩn hóa tên Phường/Xã
+ * Chuẩn hóa tên Phường/Xã/Thị trấn bằng so khớp chính xác hoặc word-boundary.
+ * Tránh lỗi includes() làm "Phường 10" biến thành "Phường 1".
  */
 export function normalizeWardName(wardName: string | null | undefined): string {
-  const norm = normalizeVietnamese(wardName)
+  const original = wardName?.trim() || ''
+  const norm = normalizeVietnamese(original)
   if (!norm) return ''
 
-  const clean = norm.replace(/^(phuong|xa|thi tran|p\.|p)\s+/i, '').trim()
+  // Tách tiền tố Phường / Xã / Thị trấn / Đặc khu (hỗ trợ cả p.10, p10)
+  const numberedMatch = norm.match(/^(?:phuong|p\.?)\s*(\d+[a-z]?)$/i)
+  if (numberedMatch?.[1]) {
+    return `Phường ${numberedMatch[1].toUpperCase()}`
+  }
 
+  const clean = norm
+    .replace(/^(?:phuong|xa|thi tran|dac khu|p\.?|x\.?|tt\.?)\s+/i, '')
+    .trim()
+
+  // 1. Ưu tiên khớp chính xác trên clean hoặc norm
   for (const [key, formatted] of Object.entries(KNOWN_WARDS)) {
-    if (clean === key || norm.includes(key)) {
+    if (clean === key || norm === key) {
       return formatted
     }
   }
 
-  // Nếu đã có tiền tố Phường thì viết hoa chữ cái đầu
-  if (/^phường/i.test(wardName?.trim() || '')) {
-    return wardName!.trim()
+  // 2. Fallback word-boundary (không bao giờ match "phuong 1" trong "phuong 10")
+  for (const [key, formatted] of Object.entries(KNOWN_WARDS)) {
+    if (matchesWholeTerm(clean, key) || matchesWholeTerm(norm, key)) {
+      return formatted
+    }
   }
 
-  // Mặc định thêm tiền tố Phường
-  const original = wardName?.trim() || ''
-  return original ? `Phường ${original.replace(/^(phường|phuong)\s+/i, '')}` : ''
+  // 3. Nếu đã có tiền tố hành chính rõ ràng thì giữ nguyên
+  if (/^(?:phường|xã|thị trấn|đặc khu)\b/i.test(original)) {
+    return original
+  }
+
+  // 4. Chuẩn hóa tiền tố viết tắt p./p
+  const strippedOriginal = original.replace(/^(?:phường|phuong|p\.?)\s+/i, '').trim()
+  return strippedOriginal ? `Phường ${strippedOriginal}` : ''
 }
 
 /**
- * Lớp bảo vệ đặc thù: Chuẩn hóa và làm sạch dữ liệu đặt xe,
- * chống nhầm lẫn đón/đến Vũng Tàu, bảo toàn cơ cấu khách và loại xe.
+ * Làm sạch và chuẩn hóa định dạng dữ liệu đặt xe.
+ * Không gán cứng địa chỉ thử nghiệm hay ép mặc định tuyến HCM–Vũng Tàu.
  */
 export function sanitizeBookingFields(fields: Partial<BookingFormFields>): BookingFormFields {
   const result: BookingFormFields = {
@@ -129,48 +179,14 @@ export function sanitizeBookingFields(fields: Partial<BookingFormFields>): Booki
     customer_phone: fields.customer_phone?.trim() || ''
   }
 
-  const normDropoffArea = normalizeVietnamese(result.dropoffArea)
-  const normDropoffWard = normalizeVietnamese(result.dropoffWard)
-  const normPickupWard = normalizeVietnamese(result.pickupWard)
-
-  // 1. Quy tắc đặc thù Vũng Tàu:
-  // Nếu điểm đến là Vũng Tàu
-  const isToVungTau = /\bvung tau\b/.test(normDropoffArea) || /\bvung tau\b/.test(normDropoffWard)
-  if (isToVungTau) {
-    result.dropoffArea = result.dropoffArea || 'Vũng Tàu'
-
-    // Chống nhầm: Nếu phường đến bị gán nhầm phường đón (ví dụ Phường Bàn Cờ, Bến Thành, Xuân Hòa)
-    const isBadWard = normDropoffWard === normPickupWard ||
-      /\b(ban co|ben thanh|xuan hoa|nhieu loc|an dong|an lac|da kao|ben nghe)\b/.test(normDropoffWard)
-
-    if (isBadWard || !result.dropoffWard.trim()) {
-      result.dropoffWard = 'Phường Vũng Tàu'
-    }
-
-    if (!result.dropoffDetail.trim() || result.dropoffDetail === 'Số 3 Nguyễn Thiện Thuật') {
-      result.dropoffDetail = 'LH'
-    }
+  if (result.pickupWard) {
+    result.pickupWard = normalizeWardName(result.pickupWard)
+  }
+  if (result.dropoffWard) {
+    result.dropoffWard = normalizeWardName(result.dropoffWard)
   }
 
-  // 2. Quy tắc Quận 3 cũ TP.HCM:
-  const normPickupArea = normalizeVietnamese(result.pickupArea)
-  if (/\bquan 3\b/.test(normPickupArea) && !result.pickupWard) {
-    result.pickupArea = 'Quận 3 cũ, TP.HCM'
-  }
-
-  // 3. Chuẩn hóa tên Phường đón nếu có từ khóa chuẩn
-  if (/\bban co\b/.test(normPickupWard)) {
-    result.pickupWard = 'Phường Bàn Cờ'
-    if (!result.pickupArea) result.pickupArea = 'TP.HCM'
-  } else if (/\bben thanh\b/.test(normPickupWard)) {
-    result.pickupWard = 'Phường Bến Thành'
-    if (!result.pickupArea) result.pickupArea = 'TP.HCM'
-  } else if (/\bxuan hoa\b/.test(normPickupWard)) {
-    result.pickupWard = 'Phường Xuân Hòa'
-    if (!result.pickupArea) result.pickupArea = 'TP.HCM'
-  }
-
-  // 4. Chuẩn hóa loại xe hợp lệ (5 chỗ hoặc 7 chỗ)
+  // Chuẩn hóa loại xe hợp lệ (5 chỗ hoặc 7 chỗ)
   if (result.car) {
     if (result.car.includes('7')) {
       result.car = '7 chỗ'
@@ -181,16 +197,22 @@ export function sanitizeBookingFields(fields: Partial<BookingFormFields>): Booki
     }
   }
 
-  // 5. Chuẩn hóa ngày (YYYY-MM-DD)
+  // Chuẩn hóa ngày (YYYY-MM-DD)
   if (result.date && !/^\d{4}-\d{2}-\d{2}$/.test(result.date)) {
     result.date = ''
   }
 
-  // 6. Chuẩn hóa giờ (HH:MM 24h)
+  // Chuẩn hóa giờ (HH:MM 24h)
   if (result.time && !/^([01]\d|2[0-3]):[0-5]\d$/.test(result.time)) {
     const timeMatch = result.time.match(/(\d{1,2}):(\d{2})/)
-    if (timeMatch && timeMatch[1] && timeMatch[2]) {
-      result.time = `${timeMatch[1].padStart(2, '0')}:${timeMatch[2]}`
+    if (timeMatch?.[1] && timeMatch[2]) {
+      const hh = Number(timeMatch[1])
+      const mm = Number(timeMatch[2])
+      if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        result.time = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
+      } else {
+        result.time = ''
+      }
     } else {
       result.time = ''
     }

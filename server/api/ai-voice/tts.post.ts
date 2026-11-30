@@ -1,7 +1,8 @@
 import {
   DEFAULT_TTS_VOICE,
   getTtsVoice,
-  isRateLimited,
+  // Tạm bỏ rate-limit để thuận tiện test
+  // isRateLimited,
   normalizeTtsText,
   synthesizeSpeech
 } from '../../utils/tts'
@@ -12,17 +13,18 @@ import {
  * Trả về audio/mpeg giọng nữ tiếng Việt để client phát trực tiếp.
  */
 export default defineEventHandler(async (event) => {
-  const ip =
-    getRequestIP(event, { xForwardedFor: true }) ||
-    getHeader(event, 'x-forwarded-for') ||
-    'local'
-
-  if (isRateLimited(ip)) {
-    throw createError({
-      statusCode: 429,
-      statusMessage: 'Hệ thống đang giới hạn số lần đọc. Vui lòng thử lại sau giây lát.'
-    })
-  }
+  // Tạm bỏ kiểm tra rate-limit 429 ở route TTS để thuận tiện test
+  // const ip =
+  //   getRequestIP(event, { xForwardedFor: true }) ||
+  //   getHeader(event, 'x-forwarded-for') ||
+  //   'local'
+  //
+  // if (isRateLimited(ip)) {
+  //   throw createError({
+  //     statusCode: 429,
+  //     statusMessage: 'Hệ thống đang giới hạn số lần đọc. Vui lòng thử lại sau giây lát.'
+  //   })
+  // }
 
   const body = await readBody<{ text?: string, voice?: string }>(event).catch(
     () => ({}) as { text?: string, voice?: string }

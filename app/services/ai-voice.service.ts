@@ -1,7 +1,7 @@
 export interface AiVoiceStatusResponse {
   live: boolean
   hasOpenAIKey: boolean
-  mode: 'live' | 'demo'
+  mode: 'live' | 'demo' | string
   model?: string
   message?: string
 }
@@ -13,7 +13,7 @@ export interface AiVoiceCatalogService {
   seats?: number
   price?: number
   description?: string
-  [key: string]: any
+  [key: string]: unknown
 }
 
 export interface AiVoiceCatalogLocation {
@@ -27,14 +27,58 @@ export interface AiVoiceCatalogLocation {
       name: string
     }>
   }>
-  [key: string]: any
+  [key: string]: unknown
 }
 
 export interface AiVoiceCatalogResponse {
   services: AiVoiceCatalogService[]
   locations?: AiVoiceCatalogLocation[]
-  cities?: any[]
-  [key: string]: any
+  cities?: unknown[]
+  [key: string]: unknown
+}
+
+export interface AiVoiceListLocationsPayload {
+  city?: string
+  query?: string
+  [key: string]: unknown
+}
+
+export interface AiVoiceListLocationsResponse {
+  cities?: Array<string | { name?: string, code?: string, [key: string]: unknown }>
+  wards?: Array<string | { name?: string, code?: string, [key: string]: unknown }>
+  city?: string
+  total?: number
+  message?: string
+  [key: string]: unknown
+}
+
+export interface AiVoiceResolveLocationPayload {
+  query?: string
+  text?: string
+  area?: string
+  ward?: string
+  city?: string
+  district?: string
+  role?: 'pickup' | 'dropoff' | string
+  [key: string]: unknown
+}
+
+export interface AiVoiceResolveLocationResponse {
+  found?: boolean
+  supported?: boolean
+  area?: string
+  city?: string
+  ward?: string
+  detail?: string
+  candidates?: Array<{
+    area?: string
+    city?: string
+    ward?: string
+    label?: string
+    [key: string]: unknown
+  }>
+  message?: string
+  [key: string]: unknown
 }
 
 export interface AiVoiceCalculatePayload {
@@ -48,10 +92,11 @@ export interface AiVoiceCalculatePayload {
   time?: string
   car?: string
   service_id?: string
-  [key: string]: any
+  [key: string]: unknown
 }
 
 export interface AiVoiceCalculateResponse {
+  supported?: boolean
   distance?: number
   duration?: number
   price?: number
@@ -60,15 +105,17 @@ export interface AiVoiceCalculateResponse {
   service_id?: string
   service_name?: string
   car_type?: string
-  routes?: any[]
+  routes?: unknown[]
   previews?: Array<{
     id_service: string
     name_service?: string
     price: number
     distance?: number
-    [key: string]: any
+    [key: string]: unknown
   }>
-  [key: string]: any
+  message?: string
+  error?: string
+  [key: string]: unknown
 }
 
 export interface BookingFormFields {
@@ -98,7 +145,7 @@ export interface AiVoiceExtractResponse {
   verified?: boolean
   demo?: boolean
   fallback?: boolean
-  [key: string]: any
+  [key: string]: unknown
 }
 
 export interface AiVoiceCreateOrderPayload {
@@ -119,7 +166,7 @@ export interface AiVoiceCreateOrderPayload {
   distance?: number
   service_id?: string
   partner_code?: string
-  [key: string]: any
+  [key: string]: unknown
 }
 
 export interface AiVoiceCreateOrderResponse {
@@ -127,8 +174,8 @@ export interface AiVoiceCreateOrderResponse {
   order_id?: string
   short_id?: string
   message?: string
-  order?: any
-  [key: string]: any
+  order?: unknown
+  [key: string]: unknown
 }
 
 export interface AiVoiceSessionResponse {
@@ -142,8 +189,8 @@ export class AiVoiceService {
   private baseUrl = '/api/ai-voice'
 
   /**
-   * Lấy trạng thái hoạt động của server AI Voice (live hoặc demo).
-   * Ném lỗi khi không gọi được API để caller phân biệt "chưa cấu hình" vs "mất kết nối".
+   * Lấy trạng thái hoạt động của server AI Voice.
+   * Ném lỗi khi không gọi được API để caller xử lý lỗi kết nối.
    */
   async getStatus(): Promise<AiVoiceStatusResponse> {
     return await $fetch<AiVoiceStatusResponse>(`${this.baseUrl}/status`, {
@@ -152,79 +199,81 @@ export class AiVoiceService {
   }
 
   /**
-   * Lấy danh mục dịch vụ xe và tỉnh/phường
+   * Lấy danh mục dịch vụ xe và tỉnh/phường thật từ server (không trả dữ liệu giả khi lỗi).
    */
   async getCatalog(): Promise<AiVoiceCatalogResponse> {
-    try {
-      return await $fetch<AiVoiceCatalogResponse>(`${this.baseUrl}/catalog`, {
-        method: 'GET'
-      })
-    } catch (error) {
-      console.warn('[AiVoiceService] getCatalog error:', error)
-      return {
-        services: [
-          { id: '1', name: 'Xe riêng 5 chỗ', seats: 5, price: 900000 },
-          { id: '2', name: 'Xe riêng 7 chỗ', seats: 7, price: 1100000 }
-        ],
-        locations: []
-      }
-    }
+    return await $fetch<AiVoiceCatalogResponse>(`${this.baseUrl}/catalog`, {
+      method: 'GET'
+    })
   }
 
   /**
-   * Tính cước và khoảng cách lộ trình
+   * Lấy danh sách tỉnh/thành phố hoặc phường/xã hợp lệ từ hệ thống Happy Trip
+   */
+  async listLocations(params?: AiVoiceListLocationsPayload): Promise<AiVoiceListLocationsResponse> {
+    const query: Record<string, string> = {}
+    if (typeof params?.city === 'string' && params.city.trim()) {
+      query.city = params.city.trim()
+    }
+    if (typeof params?.query === 'string' && params.query.trim()) {
+      query.query = params.query.trim()
+    }
+
+    return await $fetch<AiVoiceListLocationsResponse>(`${this.baseUrl}/locations`, {
+      method: 'GET',
+      query
+    })
+  }
+
+  /**
+   * Chuẩn hoá và kiểm tra địa điểm đón/trả trên hệ thống Happy Trip
+   */
+  async resolveLocation(payload: AiVoiceResolveLocationPayload): Promise<AiVoiceResolveLocationResponse> {
+    return await $fetch<AiVoiceResolveLocationResponse>(`${this.baseUrl}/resolve-location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload
+    })
+  }
+
+  /**
+   * Tính cước và khoảng cách lộ trình thật từ server
    */
   async calculate(payload: AiVoiceCalculatePayload): Promise<AiVoiceCalculateResponse> {
-    try {
-      return await $fetch<AiVoiceCalculateResponse>(`${this.baseUrl}/calculate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: payload
-      })
-    } catch (error) {
-      console.warn('[AiVoiceService] calculate error:', error)
-      throw error
-    }
+    return await $fetch<AiVoiceCalculateResponse>(`${this.baseUrl}/calculate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload
+    })
   }
 
   /**
    * Tạo đơn đặt xe mới qua AI Voice
    */
   async createOrder(payload: AiVoiceCreateOrderPayload): Promise<AiVoiceCreateOrderResponse> {
-    try {
-      return await $fetch<AiVoiceCreateOrderResponse>(`${this.baseUrl}/create-order`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: {
-          ...payload,
-          partner_code: payload.partner_code || 'ai_cs'
-        }
-      })
-    } catch (error) {
-      console.error('[AiVoiceService] createOrder error:', error)
-      throw error
-    }
+    return await $fetch<AiVoiceCreateOrderResponse>(`${this.baseUrl}/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: {
+        ...payload,
+        partner_code: payload.partner_code || 'ai_cs'
+      }
+    })
   }
 
   /**
    * Trích xuất nội dung transcript thành cấu trúc dữ liệu booking form
    */
   async extract(payload: AiVoiceExtractPayload): Promise<AiVoiceExtractResponse> {
-    try {
-      return await $fetch<AiVoiceExtractResponse>(`${this.baseUrl}/extract`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: payload
-      })
-    } catch (error) {
-      console.warn('[AiVoiceService] extract error:', error)
-      throw error
-    }
+    return await $fetch<AiVoiceExtractResponse>(`${this.baseUrl}/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload
+    })
   }
 
   /**
    * Tổng hợp giọng nữ tiếng Việt thành MP3 từ server
-   * (OpenAI TTS nếu có key, ngược lại Google Translate TTS)
    */
   async synthesize(text: string, voice?: string): Promise<Blob | null> {
     const clean = (text || '').trim()

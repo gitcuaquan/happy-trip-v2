@@ -14,7 +14,7 @@ interface CatalogCache {
     locations: Array<{
       id: string
       name: string
-      districts: Array<{ name: string; status?: boolean }>
+      districts: Array<{ name: string, status?: boolean }>
     }>
   }
   timestamp: number
@@ -35,7 +35,7 @@ export default defineEventHandler(async () => {
       getPartnerCities()
     ])
 
-    // Lấy districts cho các thành phố chính
+    // Lấy districts cho các tỉnh/thành phố thật từ Partner API
     const locations = await Promise.all(
       cities.map(async (city: PartnerCity) => {
         try {
@@ -67,42 +67,13 @@ export default defineEventHandler(async () => {
     }
 
     return result
-  } catch (error: any) {
-    console.warn('[CatalogAPI] Error fetching catalog, returning fallback:', error.message)
-    return {
-      services: [
-        {
-          id: '66947d0917482239472b9807',
-          name: 'Bao chuyến 5 chỗ (1 chiều)',
-          service_code: 'SEAT_5_ONE_WAY',
-          seats: 5,
-          price: 750000,
-          description: 'Tối đa 4 hành khách'
-        },
-        {
-          id: '66947cea17482239472b88e8',
-          name: 'Bao chuyến 7 chỗ (1 chiều)',
-          service_code: 'SEAT_7_ONE_WAY',
-          seats: 7,
-          price: 850000,
-          description: 'Tối đa 6 hành khách'
-        }
-      ],
-      cities: [
-        { id: '69d85c7e0d4befc8e55b1ead', name: 'TP Hồ Chí Minh' },
-        { id: '6789c242a67233093ddb723e', name: 'BRVT - Vũng Tàu' }
-      ],
-      locations: [
-        {
-          id: '69d85c7e0d4befc8e55b1ead',
-          name: 'TP Hồ Chí Minh',
-          districts: [
-            { name: 'Phường Bàn Cờ', status: true },
-            { name: 'Phường Bến Thành', status: true },
-            { name: 'Phường Vũng Tàu', status: true }
-          ]
-        }
-      ]
-    }
+  } catch (error: unknown) {
+    const errObj = error as { message?: string }
+    const message = errObj?.message || 'Không tải được danh mục dịch vụ và địa điểm từ hệ thống đối tác.'
+    console.error('[CatalogAPI] Error fetching catalog:', message)
+    throw createError({
+      statusCode: 502,
+      statusMessage: message
+    })
   }
 })

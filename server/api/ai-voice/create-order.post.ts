@@ -14,7 +14,7 @@ export default defineEventHandler(async (event) => {
 
   const fullName = (body.customer_name || body.full_name || 'Khách đặt qua AI Voice').trim()
 
-  // Chuẩn hóa địa chỉ
+  // Chuẩn hóa địa chỉ (không gán địa chỉ mặc định giả)
   const sanitized = sanitizeBookingFields({
     pickupArea: body.pickupArea || body.departure_city,
     pickupWard: body.pickupWard || body.departure_district || body.departure_dictrict,
@@ -29,13 +29,20 @@ export default defineEventHandler(async (event) => {
     notes: body.notes
   })
 
-  const depCity = normalizeCityName(sanitized.pickupArea) || 'TP Hồ Chí Minh'
-  const depDistrict = normalizeWardName(sanitized.pickupWard) || 'Phường Bàn Cờ'
+  const depCity = normalizeCityName(sanitized.pickupArea)
+  const depDistrict = normalizeWardName(sanitized.pickupWard)
   const depAddress = sanitized.pickupDetail || 'LH'
 
-  const destCity = normalizeCityName(sanitized.dropoffArea) || 'TP Hồ Chí Minh'
-  const destDistrict = normalizeWardName(sanitized.dropoffWard) || 'Phường Vũng Tàu'
+  const destCity = normalizeCityName(sanitized.dropoffArea)
+  const destDistrict = normalizeWardName(sanitized.dropoffWard)
   const destAddress = sanitized.dropoffDetail || 'LH'
+
+  if (!depCity || !depDistrict || !destCity || !destDistrict) {
+    return {
+      success: false,
+      message: 'Thiếu thông tin tỉnh/thành phố hoặc phường/xã của điểm đón và điểm đến.'
+    }
+  }
 
   // Xác định id_service
   const is7Seats = (sanitized.car && sanitized.car.includes('7')) || body.service_id === '66947cea17482239472b88e8' || body.id_service === '66947cea17482239472b88e8'
@@ -86,11 +93,12 @@ export default defineEventHandler(async (event) => {
       message: result.message,
       order: result.data
     }
-  } catch (error: any) {
-    console.error('[CreateOrderAPI] Error:', error.message)
+  } catch (error: unknown) {
+    const errObj = error as { message?: string }
+    console.error('[CreateOrderAPI] Error:', errObj?.message)
     return {
       success: false,
-      message: error.message || 'Lỗi khi tạo đơn hàng đối tác.'
+      message: errObj?.message || 'Lỗi khi tạo đơn hàng đối tác.'
     }
   }
 })
