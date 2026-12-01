@@ -155,6 +155,7 @@
 
 <script lang="ts" setup>
 import { gsap } from 'gsap'
+import { CONTACT_CHANNELS } from '~/constants/contact-channels'
 
 const year = new Date().getFullYear()
 
@@ -173,26 +174,7 @@ const infoLinks = [
   { label: 'Liên hệ', to: '/contact' }
 ]
 
-const floats = [
-  {
-    label: 'Chat Zalo',
-    icon: 'i-simple-icons-zalo',
-    href: 'https://zalo.me/0972970000',
-    bg: 'bg-blue-500 hover:bg-blue-600'
-  },
-  {
-    label: 'Chat Messenger',
-    icon: 'i-simple-icons-messenger',
-    href: 'https://www.facebook.com/share/17kFPUGXDn/',
-    bg: 'bg-gradient-to-br from-purple-500 via-pink-500 to-orange-400'
-  },
-  {
-    label: 'Gọi ngay',
-    icon: 'i-lucide-phone',
-    href: 'tel:0972970000',
-    bg: 'bg-primary hover:bg-orange-600'
-  }
-]
+const floats = CONTACT_CHANNELS
 
 const isOpen = ref(false)
 let closeTimer: ReturnType<typeof setTimeout> | null = null
