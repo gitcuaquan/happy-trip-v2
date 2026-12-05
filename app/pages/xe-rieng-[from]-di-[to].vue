@@ -382,12 +382,12 @@ onMounted(() => {
               Đón tận nơi, giá trọn gói không phát sinh, không cần đặt cọc.
             </p>
           </div>
-          <div class="flex items-center gap-2.5 shrink-0 w-full sm:w-auto justify-end">
+          <div class="flex flex-wrap items-center gap-2.5 shrink-0 w-full sm:w-auto justify-end">
             <UButton
               to="#dat-xe"
               color="primary"
               size="md"
-              class="font-bold rounded-xl"
+              class="font-bold rounded-xl whitespace-nowrap shrink-0"
               icon="i-lucide-arrow-up"
             >
               Đặt xe ngay
@@ -397,7 +397,7 @@ onMounted(() => {
               color="neutral"
               variant="outline"
               size="md"
-              class="font-bold rounded-xl"
+              class="font-bold rounded-xl whitespace-nowrap shrink-0"
               icon="i-lucide-phone-call"
             >
               097 297 0000

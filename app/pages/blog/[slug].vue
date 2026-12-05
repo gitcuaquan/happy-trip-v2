@@ -126,7 +126,7 @@
           />
 
           <!-- CTA Box: Book private car -->
-          <div class="p-6 sm:p-8 rounded-3xl bg-gradient-to-br from-slate-900 via-slate-800 to-slate-950 text-white shadow-xl flex flex-col sm:flex-row items-center justify-between gap-6">
+          <div class="p-5 sm:p-8 rounded-3xl bg-gradient-to-br from-slate-900 via-slate-800 to-slate-950 text-white shadow-xl flex flex-col sm:flex-row items-center justify-between gap-5 sm:gap-6">
             <div class="space-y-2 text-center sm:text-left">
               <h3 class="text-lg sm:text-xl font-bold text-white">
                 Cần Đặt Xe Riêng Đi Tỉnh 100% Không Ghép?
@@ -135,22 +135,22 @@
                 Đón trả tận nhà · Giá trọn gói 0đ phụ phí ẩn · Tài xế lịch sự chu đáo
               </p>
             </div>
-            <div class="flex items-center gap-3 shrink-0">
+            <div class="flex flex-wrap items-center justify-center gap-2.5 sm:gap-3 shrink-0">
               <UButton
                 to="/"
                 size="lg"
                 color="primary"
                 variant="solid"
-                class="rounded-full font-bold px-6 shadow-md"
+                class="rounded-full font-bold px-4 sm:px-6 shadow-md whitespace-nowrap shrink-0"
               >
                 Đặt Xe Ngay
               </UButton>
               <a
                 href="tel:0972970000"
-                class="inline-flex items-center gap-2 py-2.5 px-5 rounded-full border border-white/20 hover:bg-white/10 text-white text-sm font-bold transition-colors"
+                class="inline-flex items-center justify-center gap-1.5 sm:gap-2 py-2 sm:py-2.5 px-4 sm:px-5 rounded-full border border-white/20 hover:bg-white/10 text-white text-sm font-bold whitespace-nowrap shrink-0 transition-colors"
               >
-                <UIcon name="i-lucide-phone-call" class="size-4 text-primary" />
-                0972 97 0000
+                <UIcon name="i-lucide-phone-call" class="size-4 text-primary shrink-0" />
+                <span>0972 97 0000</span>
               </a>
             </div>
           </div>
