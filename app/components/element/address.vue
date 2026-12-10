@@ -83,6 +83,7 @@ const emit = defineEmits<{
   (e: 'update:province', value: string): void
   (e: 'update:city', value: string): void
   (e: 'update:address', value: string): void
+  (e: 'addressBlur'): void
 }>()
 
 // ─── dùng composable để cache city data ───
@@ -192,7 +193,10 @@ function onDistrictChange(district: string) {
 }
 
 function onAddressBlur() {
-  emit('update:address', detailAddress.value)
+  if (detailAddress.value !== props.address) {
+    emit('update:address', detailAddress.value)
+  }
+  emit('addressBlur')
 }
 
 watch(() => props.address, (val) => {

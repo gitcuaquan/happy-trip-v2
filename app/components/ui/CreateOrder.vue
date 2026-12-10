@@ -35,6 +35,7 @@
               label="Điểm đón"
               placeholder="Bạn đang ở đâu?"
               :exclude-district="order.destination_dictrict"
+              @address-blur="flushPendingPreview"
             />
           </div>
 
@@ -55,6 +56,7 @@
               label="Điểm đến"
               placeholder="Điểm đến của bạn?"
               :exclude-district="order.departure_dictrict"
+              @address-blur="flushPendingPreview"
             />
           </div>
 
@@ -291,7 +293,7 @@
             color="primary"
             size="lg"
             class="font-black text-sm shadow-xl transition-all duration-300 w-full block"
-            :loading="submitLoading"
+            :loading="submitLoading || previewLoading"
           >
             <span class="flex items-center justify-center gap-2 py-1 w-full">
               <UIcon
@@ -299,11 +301,13 @@
                 class="size-5"
               />
               {{
-                !hasRouteData
-                  ? "NHẬP THÔNG TIN ĐỂ XEM GIÁ"
-                  : (isLoggedIn && formSelectedAmount > 0)
-                    ? `ĐẶT CHUYẾN • ${numberToCurrency(formCustomerPay)}`
-                    : "ĐẶT CHUYẾN NGAY"
+                previewLoading
+                  ? "ĐANG TÍNH GIÁ..."
+                  : !hasRouteData
+                    ? "NHẬP THÔNG TIN ĐỂ XEM GIÁ"
+                    : (isLoggedIn && formSelectedAmount > 0)
+                      ? `ĐẶT CHUYẾN • ${numberToCurrency(formCustomerPay)}`
+                      : "ĐẶT CHUYẾN NGAY"
               }}
             </span>
           </UButton>
@@ -418,7 +422,15 @@ const services = ref([
 ])
 
 const previews = ref<OrderDetail[]>([])
+const previewLoading = ref(false)
 const formKey = ref(0)
+
+const ADDRESS_DEBOUNCE_MS = 1200
+let previewDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let inFlightPreviewKey = ''
+let inFlightPreviewPromise: Promise<void> | null = null
+let lastPreviewKey = ''
+let latestPreviewReqId = 0
 
 // ─── Modal visibility ─────────────────────────────────────
 const isModalOpen = ref(false)
@@ -501,11 +513,7 @@ onMounted(async () => {
       if (!loggedInContact.phone) loggedInContact.phone = savedOrderData.customer_phone
     }
     clearOrderFormData()
-    await calcPreviews()
-    if (!order.value.id_service) {
-      order.value.id_service = services.value[0]?.id || ''
-    }
-    fetchDiscountOptions()
+    await triggerPreviewCalculation()
     return
   }
 
@@ -520,15 +528,15 @@ onMounted(async () => {
       order.value.destination_dictrict = endpoints.dest.district
       order.value.destination_address_1 = endpoints.dest.address
 
-      await calcPreviews()
-      if (!order.value.id_service) {
-        order.value.id_service = services.value[0]?.id || ''
-      }
-      fetchDiscountOptions()
+      await triggerPreviewCalculation()
     } catch {
       // API failed, leave form empty
     }
   }
+})
+
+onBeforeUnmount(() => {
+  clearPreviewDebounce()
 })
 
 // ─── Computed ─────────────────────────────────────────────
@@ -537,10 +545,10 @@ const addressReady = computed(() => {
   return !!(
     o.departure_city
     && o.departure_dictrict
-    && o.departure_address_1
+    && o.departure_address_1?.trim()
     && o.destination_city
     && o.destination_dictrict
-    && o.destination_address_1
+    && o.destination_address_1?.trim()
   )
 })
 
@@ -602,7 +610,9 @@ type Schema = z.infer<typeof schema>
 
 // ─── Handlers ─────────────────────────────────────────────
 async function onSubmit(_e: FormSubmitEvent<Schema>) {
-  if (!canSubmit.value) return
+  const hadRouteDataBeforeFlush = hasRouteData.value
+  await flushPendingPreview()
+  if (!hadRouteDataBeforeFlush || !canSubmit.value) return
 
   // Track GA4 & Meta Pixel booking_start event
   const preview = getPreview(order.value.id_service)
@@ -752,6 +762,11 @@ function onOrderConfirmed(data: SuccessData) {
     destination_address_1: '',
     note: ''
   }
+  clearPreviewDebounce()
+  latestPreviewReqId++
+  inFlightPreviewKey = ''
+  inFlightPreviewPromise = null
+  lastPreviewKey = ''
   previews.value = []
   formDiscountOptions.value = []
   formSelectedDiscount.value = { type: null }
@@ -777,32 +792,52 @@ const dateOnly = computed(() => {
   return String(d).slice(0, 10)
 })
 
-const addressFingerprint = computed(() => {
+const routeMetaKey = computed(() => {
   const o = order.value
   return [
     o.departure_city,
     o.departure_dictrict,
-    o.departure_address_1,
     o.destination_city,
     o.destination_dictrict,
-    o.destination_address_1
+    dateOnly.value || ''
   ].join('|')
 })
 
+const detailAddressKey = computed(() => {
+  const o = order.value
+  return [
+    o.departure_address_1?.trim() || '',
+    o.destination_address_1?.trim() || ''
+  ].join('|')
+})
+
+const fullPreviewKey = computed(() => `${routeMetaKey.value}|${detailAddressKey.value}`)
+
 watch(
-  [addressReady, addressFingerprint, dateOnly],
-  async ([isReady]) => {
+  [addressReady, routeMetaKey, detailAddressKey],
+  ([isReady, newMeta, newDetail], [_oldReady, oldMeta]) => {
     if (!isReady) {
+      clearPreviewDebounce()
+      latestPreviewReqId++
+      lastPreviewKey = ''
       previews.value = []
       order.value.id_service = ''
       formDiscountOptions.value = []
       return
     }
-    await calcPreviews()
-    if (!order.value.id_service) {
-      order.value.id_service = services.value[0]?.id || ''
+
+    const targetKey = `${newMeta}|${newDetail}`
+    if (targetKey === lastPreviewKey || targetKey === inFlightPreviewKey) {
+      return
     }
-    fetchDiscountOptions()
+
+    // Chỉ thay đổi địa chỉ chi tiết: debounce dài để tránh spam API theo từng phím gõ
+    if (newMeta === oldMeta) {
+      schedulePreviewCalculation()
+    } else {
+      clearPreviewDebounce()
+      triggerPreviewCalculation()
+    }
   }
 )
 
@@ -839,28 +874,89 @@ watch(
 )
 
 // ─── API ──────────────────────────────────────────────────
-async function calcPreviews() {
-  try {
-    const results = await orderService.previewOrderV2(order.value)
-    previews.value = Array.isArray(results) ? results : []
-  } catch {
-    previews.value = []
+function clearPreviewDebounce() {
+  if (previewDebounceTimer) {
+    clearTimeout(previewDebounceTimer)
+    previewDebounceTimer = null
+  }
+}
+
+function schedulePreviewCalculation() {
+  clearPreviewDebounce()
+  previewDebounceTimer = setTimeout(() => {
+    previewDebounceTimer = null
+    triggerPreviewCalculation()
+  }, ADDRESS_DEBOUNCE_MS)
+}
+
+async function flushPendingPreview() {
+  if (previewDebounceTimer) {
+    clearPreviewDebounce()
+    await triggerPreviewCalculation()
+    return
+  }
+  if (inFlightPreviewPromise) {
+    await inFlightPreviewPromise
+  }
+}
+
+async function triggerPreviewCalculation() {
+  if (!addressReady.value) return
+  const key = fullPreviewKey.value
+  if (key === lastPreviewKey) return
+  if (key === inFlightPreviewKey && inFlightPreviewPromise) {
+    await inFlightPreviewPromise
+    return
   }
 
-  // Track GA4 view_price event khi xem được giá
-  if (previews.value.length > 0) {
-    const firstPreview = previews.value.find(p => p.price_guest_after > 0)
-    const params = {
-      route_from: order.value.departure_city,
-      route_to: order.value.destination_city,
-      service_name: services.value.find(
-        s => s.id === firstPreview?.id_service
-      )?.name,
-      price: firstPreview?.price_guest_after
+  const reqId = ++latestPreviewReqId
+  inFlightPreviewKey = key
+  previewLoading.value = true
+
+  const task = (async () => {
+    try {
+      const results = await orderService.previewOrderV2(order.value)
+      if (reqId !== latestPreviewReqId) return
+      previews.value = Array.isArray(results) ? results : []
+      lastPreviewKey = key
+
+      if (!order.value.id_service || !getPreview(order.value.id_service)) {
+        const firstAvailable = previews.value.find(p => p.price_guest_after > 0)
+        order.value.id_service = firstAvailable?.id_service || services.value[0]?.id || ''
+      }
+
+      // Track GA4 view_price event khi xem được giá
+      if (previews.value.length > 0) {
+        const firstPreview = previews.value.find(p => p.price_guest_after > 0)
+        const params = {
+          route_from: order.value.departure_city,
+          route_to: order.value.destination_city,
+          service_name: services.value.find(
+            s => s.id === firstPreview?.id_service
+          )?.name,
+          price: firstPreview?.price_guest_after
+        }
+        trackViewPrice(params)
+        trackPixelViewPrice(params)
+      }
+
+      fetchDiscountOptions()
+    } catch {
+      if (reqId !== latestPreviewReqId) return
+      previews.value = []
+    } finally {
+      if (inFlightPreviewKey === key) {
+        inFlightPreviewKey = ''
+        inFlightPreviewPromise = null
+      }
+      if (reqId === latestPreviewReqId) {
+        previewLoading.value = false
+      }
     }
-    trackViewPrice(params)
-    trackPixelViewPrice(params)
-  }
+  })()
+
+  inFlightPreviewPromise = task
+  await task
 }
 </script>
 
