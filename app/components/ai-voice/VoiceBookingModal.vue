@@ -6,6 +6,7 @@ import { useVoiceBookingSync, type VoiceBookingForm, type CskhHandoffEvent } fro
 import { customerService } from '~/services/customer.service'
 import { orderService } from '~/services/order.service'
 import { aiVoiceService, type AiVoiceCreateOrderResponse } from '~/services/ai-voice.service'
+import { downloadVoiceLogFile } from '~/utils/voice-log-export'
 import type { CreateOrderByAjaxPayload } from '~/type'
 
 interface Props {
@@ -341,6 +342,7 @@ const handleResetBooking = () => {
   orderSubmitError.value = null
   cskhSubmitted.value = false
   voice.clearTranscript()
+  voice.resetDraftLog()
   sync.resetForm()
   ensureDefaultDateTime()
   const cust = getCustomer.value
@@ -358,6 +360,39 @@ const submitCskhHandoff = () => {
   }
   cskhSubmitted.value = true
 }
+
+// ─── Tải log hội thoại TEST (JSON / TXT) ─────────────────
+const hasVoiceLogData = computed(() =>
+  voice.callSessions.value.length > 0
+  || voice.transcriptMessages.value.length > 0
+  || voice.diagnosticEvents.value.length > 0
+)
+
+const handleDownloadVoiceLog = (format: 'json' | 'txt') => {
+  downloadVoiceLogFile(format, {
+    draftId: voice.draftId.value,
+    sessions: voice.callSessions.value,
+    bookingForm: { ...sync.bookingForm },
+    fareQuote: sync.calculationResult.value ? { ...sync.calculationResult.value } : null,
+    orderResult: orderSuccessData.value ? { ...orderSuccessData.value } : null,
+    diagnosticEvents: voice.diagnosticEvents.value
+  })
+}
+
+const downloadLogMenuItems = computed(() => [
+  [
+    {
+      label: 'Tải file JSON (.json)',
+      icon: 'i-lucide-file-code',
+      onSelect: () => handleDownloadVoiceLog('json')
+    },
+    {
+      label: 'Tải file TXT (.txt)',
+      icon: 'i-lucide-file-text',
+      onSelect: () => handleDownloadVoiceLog('txt')
+    }
+  ]
+])
 
 // ─── Trạng thái xác minh điểm đón / điểm đến / liên hệ ──
 const pickupStatus = computed(() => {
@@ -406,6 +441,7 @@ const modalDescription = computed(() => {
 // ─── Vòng đời modal ──────────────────────────────────────
 watch(isOpen, async (newVal) => {
   if (newVal) {
+    voice.resetDraftLog()
     orderSuccessData.value = null
     showOtpStep.value = false
     otpValue.value = []
@@ -1338,7 +1374,7 @@ const handleClose = () => {
 
               <!-- STATE 1: KHỐI HỘI THOẠI TRỰC TIẾP (MỖI LẦN NÓI 1 BLOCK RIÊNG) -->
               <div
-                v-if="!isManualEntry || voice.transcriptMessages.value.length > 0"
+                v-if="!isManualEntry || hasVoiceLogData"
                 class="rounded-2xl bg-slate-50/80 p-3.5"
               >
                 <div class="flex items-center justify-between gap-2">
@@ -1361,18 +1397,33 @@ const handleClose = () => {
                       {{ activeToolLabel }}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    :disabled="!voice.assistantTranscript.value"
-                    class="inline-flex shrink-0 cursor-pointer items-center gap-1 text-xs font-semibold text-[#ea580c] transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-40"
-                    @click="replayAssistant()"
-                  >
-                    <UIcon
-                      name="i-lucide-volume-2"
-                      class="size-3.5"
-                    />
-                    <span>Nghe lại</span>
-                  </button>
+                  <div class="flex shrink-0 items-center gap-2.5">
+                    <UDropdownMenu v-if="hasVoiceLogData" :items="downloadLogMenuItems">
+                      <button
+                        type="button"
+                        class="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 shadow-xs ring-1 ring-slate-200/80 transition-colors hover:bg-slate-50 hover:text-slate-900"
+                        title="Tải log hội thoại, prompt, phản hồi và 6 tool (JSON / TXT)"
+                      >
+                        <UIcon
+                          name="i-lucide-download"
+                          class="size-3"
+                        />
+                        <span>Tải log hội thoại</span>
+                      </button>
+                    </UDropdownMenu>
+                    <button
+                      type="button"
+                      :disabled="!voice.assistantTranscript.value"
+                      class="inline-flex shrink-0 cursor-pointer items-center gap-1 text-xs font-semibold text-[#ea580c] transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-40"
+                      @click="replayAssistant()"
+                    >
+                      <UIcon
+                        name="i-lucide-volume-2"
+                        class="size-3.5"
+                      />
+                      <span>Nghe lại</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div
@@ -2080,13 +2131,24 @@ const handleClose = () => {
               </div>
             </div>
 
-            <button
-              type="button"
-              class="inline-flex h-11 w-full cursor-pointer items-center justify-center rounded-xl bg-[#ea580c] px-4 text-sm font-bold text-white transition-colors hover:bg-[#c2410c]"
-              @click="handleClose"
-            >
-              Đóng
-            </button>
+            <div class="flex flex-col gap-2">
+              <UDropdownMenu v-if="hasVoiceLogData" :items="downloadLogMenuItems">
+                <button
+                  type="button"
+                  class="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-slate-100 px-4 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-200/75"
+                >
+                  <UIcon name="i-lucide-download" class="size-3.5" />
+                  <span>Tải log hội thoại (JSON / TXT)</span>
+                </button>
+              </UDropdownMenu>
+              <button
+                type="button"
+                class="inline-flex h-11 w-full cursor-pointer items-center justify-center rounded-xl bg-[#ea580c] px-4 text-sm font-bold text-white transition-colors hover:bg-[#c2410c]"
+                @click="handleClose"
+              >
+                Đóng
+              </button>
+            </div>
           </div>
         </div>
       </div>

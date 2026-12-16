@@ -16,6 +16,116 @@ export interface TranscriptMessage {
   itemId?: string
 }
 
+export interface VoiceDiagnosticEvent {
+  timestamp: string
+  level: 'info' | 'warn' | 'error'
+  type: string
+  message?: string
+  data?: unknown
+}
+
+export interface VoiceTranscriptDeltaLog {
+  seq: number
+  draft_id: string
+  session_id: string
+  event_type: string
+  role: 'user' | 'assistant'
+  delta: string
+  start_ms: number | null
+  end_ms: number | null
+  item_id?: string
+  event_id?: string
+  timestamp: string
+}
+
+export interface VoiceToolCallLog {
+  call_id: string
+  draft_id: string
+  session_id: string
+  tool_name: string
+  args: Record<string, unknown>
+  output: unknown
+  error: string | null
+  duration_ms: number | null
+  started_at: string
+  ended_at: string | null
+}
+
+export interface VoiceDataChannelLog {
+  seq: number
+  draft_id: string
+  session_id: string
+  direction: 'prompt_in' | 'response_out' | 'error'
+  event_type: string
+  event_id?: string
+  payload: unknown
+  timestamp: string
+}
+
+export interface VoiceTimelineTurn {
+  seq: number
+  draft_id: string
+  session_id: string
+  role: 'user' | 'assistant'
+  text: string
+  start_ms: number | null
+  end_ms: number | null
+  item_id?: string
+  timestamp: string
+}
+
+export interface VoiceSessionRecord {
+  session_id: string
+  draft_id: string
+  openai_session_id: string | null
+  is_resume: boolean
+  started_at: string
+  ended_at: string | null
+  duration_seconds: number
+  ended_reason: SessionEndedReason | 'error' | null
+  prompts: VoiceDataChannelLog[]
+  responses: VoiceDataChannelLog[]
+  errors: VoiceDataChannelLog[]
+  transcript_deltas: VoiceTranscriptDeltaLog[]
+  tool_calls: VoiceToolCallLog[]
+}
+
+const SENSITIVE_KEY_PATTERN = /^(api[-_]?key|openai[-_]?key|partner[-_]?key|token|auth[-_]?token|access[-_]?token|refresh[-_]?token|secret|password|pass|otp|pin|authorization|bearer|cookie|credential|sdp)$/i
+const SENSITIVE_KEY_PARTIAL_PATTERN = /(api[-_]?key|token|secret|password|authorization|cookie|credential)/i
+
+function sanitizeVoiceLogString(text: string): string {
+  return text
+    .replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_API_KEY]')
+    .replace(/\bhip_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{10,}\b/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\b/g, '[REDACTED_JWT]')
+}
+
+export function sanitizeVoiceLogValue(value: unknown, keyHint = '', depth = 0): unknown {
+  if (keyHint && (SENSITIVE_KEY_PATTERN.test(keyHint) || SENSITIVE_KEY_PARTIAL_PATTERN.test(keyHint))) {
+    return '[REDACTED]'
+  }
+  if (value === null || value === undefined) return value
+  if (typeof value === 'string') return sanitizeVoiceLogString(value)
+  if (typeof value === 'number' || typeof value === 'boolean') return value
+  if (depth >= 6) return '[TRUNCATED]'
+  if (Array.isArray(value)) {
+    return value.map(item => sanitizeVoiceLogValue(item, '', depth + 1))
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = sanitizeVoiceLogValue(v, k, depth + 1)
+    }
+    return out
+  }
+  return String(value)
+}
+
+function createLogUid(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+}
+
 export interface ResumeSessionContext {
   bookingForm?: Record<string, unknown>
   missingFields?: string[]
@@ -65,6 +175,163 @@ export function useTripVoice(options?: {
   const cskhHandoffEvent = ref<Record<string, unknown> | null>(null)
   const activeToolName = ref<string | null>(null)
   let activeToolCount = 0
+
+  // Nhật ký kỹ thuật phiên gọi (WebRTC / Live / Tool calls / Lỗi)
+  const diagnosticEvents = ref<VoiceDiagnosticEvent[]>([])
+
+  // Nhật ký chuẩn hóa theo Draft ID & từng Session ID (dùng cho tải log trên TEST)
+  const draftId = ref<string>(createLogUid('draft'))
+  const activeSessionId = ref<string>('')
+  const callSessions = ref<VoiceSessionRecord[]>([])
+  let logSeq = 0
+
+  const getActiveSessionRecord = (): VoiceSessionRecord | null => {
+    if (!activeSessionId.value) return null
+    return callSessions.value.find(s => s.session_id === activeSessionId.value) || null
+  }
+
+  const ensureActiveSessionRecord = (): VoiceSessionRecord => {
+    const existing = getActiveSessionRecord()
+    if (existing) return existing
+    const newId = createLogUid('sess')
+    activeSessionId.value = newId
+    const created: VoiceSessionRecord = {
+      session_id: newId,
+      draft_id: draftId.value,
+      openai_session_id: null,
+      is_resume: false,
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      duration_seconds: 0,
+      ended_reason: null,
+      prompts: [],
+      responses: [],
+      errors: [],
+      transcript_deltas: [],
+      tool_calls: []
+    }
+    callSessions.value.push(created)
+    return created
+  }
+
+  const beginSessionLogRecord = (isResume: boolean): VoiceSessionRecord => {
+    const newId = createLogUid('sess')
+    activeSessionId.value = newId
+    const rec: VoiceSessionRecord = {
+      session_id: newId,
+      draft_id: draftId.value,
+      openai_session_id: null,
+      is_resume: isResume,
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      duration_seconds: 0,
+      ended_reason: null,
+      prompts: [],
+      responses: [],
+      errors: [],
+      transcript_deltas: [],
+      tool_calls: []
+    }
+    callSessions.value.push(rec)
+    return rec
+  }
+
+  const finalizeSessionLogRecord = (reason: SessionEndedReason | 'error' | null) => {
+    const rec = getActiveSessionRecord()
+    if (!rec) return
+    const endedAt = new Date().toISOString()
+    rec.ended_at = endedAt
+    rec.ended_reason = reason
+    const startedMs = Date.parse(rec.started_at) || Date.now()
+    const endedMs = Date.parse(endedAt) || Date.now()
+    rec.duration_seconds = Math.max(0, Math.round((endedMs - startedMs) / 1000))
+  }
+
+  const recordDataChannelLog = (
+    direction: VoiceDataChannelLog['direction'],
+    eventType: string,
+    payload: unknown,
+    eventId?: string
+  ) => {
+    const rec = ensureActiveSessionRecord()
+    const entry: VoiceDataChannelLog = {
+      seq: ++logSeq,
+      draft_id: rec.draft_id,
+      session_id: rec.session_id,
+      direction,
+      event_type: eventType,
+      event_id: eventId,
+      payload: sanitizeVoiceLogValue(payload),
+      timestamp: new Date().toISOString()
+    }
+    if (direction === 'prompt_in') {
+      rec.prompts.push(entry)
+    } else if (direction === 'error') {
+      rec.errors.push(entry)
+    } else {
+      rec.responses.push(entry)
+    }
+  }
+
+  const recordTranscriptDeltaLog = (params: {
+    eventType: string
+    role: 'user' | 'assistant'
+    delta: string
+    startMs: number | null
+    endMs: number | null
+    itemId?: string
+    eventId?: string
+  }) => {
+    const rec = ensureActiveSessionRecord()
+    rec.transcript_deltas.push({
+      seq: ++logSeq,
+      draft_id: rec.draft_id,
+      session_id: rec.session_id,
+      event_type: params.eventType,
+      role: params.role,
+      delta: sanitizeVoiceLogString(params.delta),
+      start_ms: params.startMs,
+      end_ms: params.endMs,
+      item_id: params.itemId,
+      event_id: params.eventId,
+      timestamp: new Date().toISOString()
+    })
+  }
+
+  const resetDraftLog = () => {
+    draftId.value = createLogUid('draft')
+    activeSessionId.value = ''
+    callSessions.value = []
+    logSeq = 0
+    diagnosticEvents.value = []
+  }
+
+  const recordDiagnostic = (
+    level: VoiceDiagnosticEvent['level'],
+    type: string,
+    message?: string,
+    data?: unknown
+  ) => {
+    const cleanMessage = typeof message === 'string' ? sanitizeVoiceLogString(message) : message
+    const cleanData = data !== undefined ? sanitizeVoiceLogValue(data) : undefined
+    diagnosticEvents.value.push({
+      timestamp: new Date().toISOString(),
+      level,
+      type,
+      message: cleanMessage,
+      data: cleanData
+    })
+    if (diagnosticEvents.value.length > 250) {
+      diagnosticEvents.value.shift()
+    }
+    if (level === 'error' && activeSessionId.value) {
+      recordDataChannelLog('error', type, { message: cleanMessage, data: cleanData })
+    }
+  }
+
+  const clearDiagnosticEvents = () => {
+    diagnosticEvents.value = []
+  }
 
   // Âm thanh và visualizer
   const audioLevel = ref(0)
@@ -512,6 +779,15 @@ export function useTripVoice(options?: {
   // ─── Xử lý Tool Calling trên WebRTC DataChannel ───────────────────────
   const sendDataChannelEvent = (payload: Record<string, unknown>): boolean => {
     if (!dc || dc.readyState !== 'open') return false
+    const eventType = String(payload.type || '')
+    const eventId = typeof payload.event_id === 'string' ? payload.event_id : undefined
+    if (
+      eventType === 'response.item.create'
+      || eventType === 'response.create'
+      || eventType === 'session.update'
+    ) {
+      recordDataChannelLog('prompt_in', eventType, payload, eventId)
+    }
     try {
       dc.send(JSON.stringify(payload))
       return true
@@ -544,10 +820,28 @@ export function useTripVoice(options?: {
     handledCallIds.add(callId)
 
     const args = parseToolArgs(rawArgs)
+    const startedAt = Date.now()
+    const startedAtIso = new Date(startedAt).toISOString()
+    const sessionRec = ensureActiveSessionRecord()
+    const toolLogEntry: VoiceToolCallLog = {
+      call_id: callId,
+      draft_id: sessionRec.draft_id,
+      session_id: sessionRec.session_id,
+      tool_name: name,
+      args: sanitizeVoiceLogValue(args) as Record<string, unknown>,
+      output: null,
+      error: null,
+      duration_ms: null,
+      started_at: startedAtIso,
+      ended_at: null
+    }
+    sessionRec.tool_calls.push(toolLogEntry)
     let output: unknown
+    let thrownError: string | null = null
 
     activeToolCount++
     activeToolName.value = name
+    recordDiagnostic('info', `tool.start:${name}`, `Bắt đầu tool ${name}`, args)
 
     try {
       if (activeToolHandler) {
@@ -576,9 +870,10 @@ export function useTripVoice(options?: {
       }
     } catch (err: unknown) {
       const detail = err as { data?: { message?: string }, statusMessage?: string, message?: string }
+      thrownError = detail?.data?.message || detail?.statusMessage || detail?.message || `Lỗi thực thi tool ${name}`
       output = {
         ok: false,
-        error: detail?.data?.message || detail?.statusMessage || detail?.message || `Lỗi thực thi tool ${name}`
+        error: thrownError
       }
     } finally {
       activeToolCount = Math.max(0, activeToolCount - 1)
@@ -586,6 +881,22 @@ export function useTripVoice(options?: {
         activeToolName.value = null
       }
     }
+
+    const durationMs = Date.now() - startedAt
+    const outObj = output && typeof output === 'object' ? (output as Record<string, unknown>) : null
+    const hasToolError = Boolean(thrownError) || outObj?.ok === false || Boolean(outObj?.error)
+    toolLogEntry.output = sanitizeVoiceLogValue(output)
+    toolLogEntry.error = thrownError
+      ? sanitizeVoiceLogString(thrownError)
+      : (hasToolError ? sanitizeVoiceLogString(String(outObj?.error || outObj?.message || 'Tool failed')) : null)
+    toolLogEntry.duration_ms = durationMs
+    toolLogEntry.ended_at = new Date().toISOString()
+    recordDiagnostic(
+      hasToolError ? 'warn' : 'info',
+      `tool.done:${name}`,
+      `Tool ${name} xong (${durationMs}ms)`,
+      output
+    )
 
     if (!dc || dc.readyState !== 'open') return
 
@@ -765,6 +1076,13 @@ export function useTripVoice(options?: {
 
     if (eventType === 'session.started' || eventType === 'session.created') {
       console.info(`[useTripVoice] Live ${eventType}:`, e.session || '')
+      const sessionObj = e.session && typeof e.session === 'object' ? (e.session as Record<string, unknown>) : null
+      const rec = ensureActiveSessionRecord()
+      if (sessionObj && typeof sessionObj.id === 'string' && sessionObj.id) {
+        rec.openai_session_id = sessionObj.id
+      }
+      recordDataChannelLog('response_out', eventType, { session_id: sessionObj?.id || rec.openai_session_id }, typeof e.event_id === 'string' ? e.event_id : undefined)
+      recordDiagnostic('info', eventType, 'Phiên OpenAI Live đã sẵn sàng')
       isConnected.value = true
       isConnecting.value = false
       mode.value = 'live'
@@ -776,11 +1094,13 @@ export function useTripVoice(options?: {
     if (eventType === 'session.delegation.created') {
       if (activeUserTurn) finalizeTurn('user')
       console.info('[useTripVoice] Delegation created:', e.delegation)
+      recordDiagnostic('info', eventType, 'Khởi tạo luồng xử lý tool', e.delegation)
       return
     }
 
     if (eventType === 'info') {
       console.info('[useTripVoice] Live info:', e.code, e.message)
+      recordDiagnostic('info', 'live.info', String(e.message || e.code || ''), { code: e.code })
       return
     }
 
@@ -794,12 +1114,21 @@ export function useTripVoice(options?: {
       (eventType === 'session.input_transcript.delta' || eventType === 'conversation.item.input_audio_transcription.delta')
       && typeof e.delta === 'string'
     ) {
-      const startMs = typeof e.start_ms === 'number' ? e.start_ms : undefined
-      const endMs = typeof e.end_ms === 'number' ? e.end_ms : undefined
-      if (startMs !== undefined && lastInputEndMs > 0 && startMs - lastInputEndMs > 1800 && activeUserTurn) {
+      const startMs = typeof e.start_ms === 'number' ? e.start_ms : null
+      const endMs = typeof e.end_ms === 'number' ? e.end_ms : null
+      recordTranscriptDeltaLog({
+        eventType,
+        role: 'user',
+        delta: e.delta,
+        startMs,
+        endMs,
+        itemId,
+        eventId: typeof e.event_id === 'string' ? e.event_id : undefined
+      })
+      if (startMs !== null && lastInputEndMs > 0 && startMs - lastInputEndMs > 1800 && activeUserTurn) {
         finalizeTurn('user')
       }
-      if (endMs !== undefined) lastInputEndMs = endMs
+      if (endMs !== null) lastInputEndMs = endMs
       inputParts.value.push(e.delta)
       appendTurnDelta('user', e.delta, itemId)
       emitSpeechDelta(e.delta)
@@ -811,6 +1140,7 @@ export function useTripVoice(options?: {
       || eventType === 'conversation.item.input_audio_transcription.completed'
     ) {
       const fullText = typeof e.transcript === 'string' ? e.transcript : undefined
+      recordDataChannelLog('response_out', eventType, { transcript: fullText, item_id: itemId }, typeof e.event_id === 'string' ? e.event_id : undefined)
       finalizeTurn('user', fullText, itemId)
       return
     }
@@ -826,12 +1156,21 @@ export function useTripVoice(options?: {
         || eventType === 'response.audio_transcript.delta')
       && typeof e.delta === 'string'
     ) {
-      const startMs = typeof e.start_ms === 'number' ? e.start_ms : undefined
-      const endMs = typeof e.end_ms === 'number' ? e.end_ms : undefined
-      if (startMs !== undefined && lastOutputEndMs > 0 && startMs - lastOutputEndMs > 1800 && activeAssistantTurn) {
+      const startMs = typeof e.start_ms === 'number' ? e.start_ms : null
+      const endMs = typeof e.end_ms === 'number' ? e.end_ms : null
+      recordTranscriptDeltaLog({
+        eventType,
+        role: 'assistant',
+        delta: e.delta,
+        startMs,
+        endMs,
+        itemId,
+        eventId: typeof e.event_id === 'string' ? e.event_id : undefined
+      })
+      if (startMs !== null && lastOutputEndMs > 0 && startMs - lastOutputEndMs > 1800 && activeAssistantTurn) {
         finalizeTurn('assistant')
       }
-      if (endMs !== undefined) lastOutputEndMs = endMs
+      if (endMs !== null) lastOutputEndMs = endMs
       outputParts.value.push(e.delta)
       appendTurnDelta('assistant', e.delta, itemId)
       return
@@ -844,6 +1183,7 @@ export function useTripVoice(options?: {
       || eventType === 'response.done'
     ) {
       const fullText = typeof e.transcript === 'string' ? e.transcript : undefined
+      recordDataChannelLog('response_out', eventType, { transcript: fullText, item_id: itemId, response: e.response }, typeof e.event_id === 'string' ? e.event_id : undefined)
       finalizeTurn('assistant', fullText, itemId)
       return
     }
@@ -857,8 +1197,11 @@ export function useTripVoice(options?: {
       if (innerType === 'response.failed') {
         const resp = inner.response as { error?: { message?: string, code?: string } } | undefined
         console.error('[useTripVoice] Delegated response.failed:', resp?.error || inner)
+        recordDataChannelLog('error', 'response.failed', resp?.error || inner, typeof inner.event_id === 'string' ? inner.event_id : undefined)
+        recordDiagnostic('error', 'response.failed', resp?.error?.message || 'Delegated response failed', resp?.error || inner)
       }
       if (innerType === 'response.done' || innerType === 'response.completed') {
+        recordDataChannelLog('response_out', `response.event:${innerType}`, inner.response || inner, typeof inner.event_id === 'string' ? inner.event_id : undefined)
         if (activeAssistantTurn) finalizeTurn('assistant')
       }
       return
@@ -869,6 +1212,7 @@ export function useTripVoice(options?: {
     if (eventType === 'session.closed') {
       const reason = String(e.reason || '')
       console.warn('[useTripVoice] Live session.closed:', reason, e.usage || '')
+      recordDiagnostic('warn', 'session.closed', `OpenAI đóng phiên: ${reason || 'unknown'}`, e.usage)
       if (reason === 'expired') {
         statusMessage.value = 'Phiên Live kết thúc sau 3 phút. Nhấn "Tiếp tục phiên" để trò chuyện tiếp.'
         endSession('timeout')
@@ -926,6 +1270,7 @@ export function useTripVoice(options?: {
     voiceError.value = message
     statusMessage.value = message
     isConnecting.value = false
+    recordDiagnostic('error', `voice.error:${kind}`, message)
   }
 
   const describeSessionError = (err: unknown): { kind: VoiceErrorKind, message: string } => {
@@ -1071,10 +1416,13 @@ export function useTripVoice(options?: {
     if (!preserveTranscript) {
       cskhHandoffEvent.value = null
       clearTranscript()
+      clearDiagnosticEvents()
     } else {
       if (activeUserTurn) finalizeTurn('user')
       if (activeAssistantTurn) finalizeTurn('assistant')
     }
+    beginSessionLogRecord(Boolean(preserveTranscript))
+    recordDiagnostic('info', preserveTranscript ? 'session.resuming' : 'session.starting', preserveTranscript ? 'Khôi phục phiên Live' : 'Bắt đầu phiên Live mới')
     remainingSeconds.value = sessionDurationSeconds
 
     const hasLiveMicTrack = Boolean(
@@ -1154,6 +1502,7 @@ export function useTripVoice(options?: {
         if (mySeq !== currentSessionSeq) return
         remoteStream = e.streams[0] || new MediaStream([e.track])
         console.info('[useTripVoice] Remote audio track received:', e.track.kind, 'stream tracks:', remoteStream.getTracks().length)
+        recordDiagnostic('info', 'webrtc.ontrack', `Nhận remote audio (${e.track.kind})`)
 
         if (!remoteAudioElement) {
           remoteAudioElement = document.createElement('audio')
@@ -1173,6 +1522,7 @@ export function useTripVoice(options?: {
           .catch((err) => {
             console.warn('[useTripVoice] Trình duyệt chặn autoplay âm thanh WebRTC:', err)
             audioPlaybackBlocked.value = true
+            recordDiagnostic('warn', 'audio.autoplay_blocked', 'Trình duyệt chặn autoplay âm thanh WebRTC')
           })
 
         if (audioContext && remoteStream) {
@@ -1192,6 +1542,7 @@ export function useTripVoice(options?: {
         if (mySeq !== currentSessionSeq) return
         const state = peer.connectionState
         console.info('[useTripVoice] WebRTC connectionState:', state)
+        recordDiagnostic(state === 'failed' || state === 'disconnected' ? 'warn' : 'info', 'webrtc.connection_state', state)
         if ((state === 'failed' || state === 'disconnected' || state === 'closed') && !isStopping.value && (isConnected.value || isConnecting.value)) {
           mode.value = 'error'
           setVoiceError('connection', 'Mất kết nối WebRTC tới trợ lý AI. Vui lòng bấm "Tiếp tục phiên" để kết nối lại.')
@@ -1217,6 +1568,7 @@ export function useTripVoice(options?: {
           : '[Khách vừa kết nối cuộc gọi]: Hãy chủ động chào khách ngắn gọn bằng tiếng Việt theo đúng quy tắc: "Dạ em chào anh chị! Anh/chị đi từ đâu đến đâu để em báo giá ạ?"'
 
         console.info(`[useTripVoice] Sending ${resumeContext ? 'resume context' : 'opening greeting'} via response.item.create + response.create`)
+        recordDiagnostic('info', resumeContext ? 'prompt.resume' : 'prompt.greeting', resumeContext ? 'Gửi ngữ cảnh khôi phục phiên' : 'Gửi lệnh kích hoạt lời chào')
 
         sendDataChannelEvent({
           type: 'response.item.create',
@@ -1243,6 +1595,7 @@ export function useTripVoice(options?: {
       dataChannel.onopen = () => {
         if (mySeq !== currentSessionSeq) return
         console.info('[useTripVoice] DataChannel oai-events opened')
+        recordDiagnostic('info', 'datachannel.open', 'Kênh dữ liệu oai-events đã mở')
       }
       dataChannel.onmessage = (ev) => {
         if (mySeq !== currentSessionSeq) return
@@ -1258,6 +1611,7 @@ export function useTripVoice(options?: {
       dataChannel.onerror = (ev) => {
         if (mySeq !== currentSessionSeq) return
         console.error('[useTripVoice] DataChannel error:', ev)
+        recordDiagnostic('error', 'datachannel.error', 'Lỗi DataChannel oai-events')
         if (!isStopping.value && (isConnected.value || isConnecting.value)) {
           mode.value = 'error'
           setVoiceError('connection', 'Lỗi kênh dữ liệu OpenAI Live. Vui lòng bấm "Tiếp tục phiên".')
@@ -1315,6 +1669,12 @@ export function useTripVoice(options?: {
         )
       }
 
+      if (sessionResult.sessionId) {
+        const activeRec = getActiveSessionRecord()
+        if (activeRec) activeRec.openai_session_id = sessionResult.sessionId
+      }
+      recordDiagnostic('info', 'sdp.handshake_ok', 'Tạo phiên OpenAI Live thành công', { sessionId: sessionResult.sessionId })
+
       await peer.setRemoteDescription({ type: 'answer', sdp: sessionResult.sdp })
       if (mySeq !== currentSessionSeq) return
 
@@ -1342,6 +1702,7 @@ export function useTripVoice(options?: {
 
       const described = describeSessionError(err)
       setVoiceError(described.kind, described.message)
+      finalizeSessionLogRecord('error')
       if (preserveTranscript) {
         canResumeSession.value = true
         sessionEndedReason.value = 'disconnected'
@@ -1402,6 +1763,8 @@ export function useTripVoice(options?: {
     speakerMode.value = 'idle'
     sessionEndedReason.value = reason
     canResumeSession.value = reason === 'timeout' || reason === 'disconnected'
+    finalizeSessionLogRecord(reason)
+    recordDiagnostic(reason === 'disconnected' ? 'warn' : 'info', 'session.ended', `Kết thúc phiên (${reason || 'manual'})`)
 
     if (!voiceError.value && reason !== 'timeout') {
       statusMessage.value = 'Đã kết thúc cuộc gọi. Thông tin chuyến đi được lưu giữ.'
@@ -1534,12 +1897,18 @@ export function useTripVoice(options?: {
     isTtsPlaying,
     cskhHandoffEvent,
     activeToolName,
+    diagnosticEvents,
+    draftId,
+    activeSessionId,
+    callSessions,
 
     // Hành động
     startSession,
     resumeSession,
     stopSession,
     clearTranscript,
+    clearDiagnosticEvents,
+    resetDraftLog,
     toggleMute,
     sendManualUpdate,
     speakTrip,

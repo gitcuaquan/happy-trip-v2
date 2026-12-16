@@ -180,6 +180,7 @@ export interface AiVoiceCreateOrderResponse {
 
 export interface AiVoiceSessionResponse {
   sdp?: string
+  sessionId?: string
   demo?: boolean
   error?: string
   message?: string
