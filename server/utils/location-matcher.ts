@@ -184,6 +184,10 @@ const CITY_ALIAS_GROUPS: Array<{ targetCity: string, keywords: string[] }> = [
     targetCity: 'TP Hồ Chí Minh',
     keywords: [
       'tp ho chi minh', 'ho chi minh', 'tphcm', 'tp hcm', 'hcm', 'sai gon', 'sg',
+      'san bay tan son nhat', 'tan son nhat', 'tsn',
+      'thu duc', 'binh thanh', 'go vap', 'tan binh', 'phu nhuan', 'tan phu', 'binh tan',
+      'quan 2', 'quan 4', 'quan 5', 'quan 6', 'quan 7', 'quan 8', 'quan 10', 'quan 11', 'quan 12',
+      'nha be', 'hoc mon', 'cu chi', 'binh chanh', 'can gio',
       'binh duong', 'thu dau mot', 'di an', 'thuan an', 'ben cat', 'tan uyen', 'bau bang', 'dau tieng', 'phu giao',
       'ba ria vung tau', 'ba ria - vung tau', 'brvt', 'br-vt', 'vung tau', 'vungtau', 'ba ria',
       'phu my', 'long hai', 'phuoc hai', 'ho tram', 'xuyen moc', 'dat do', 'long dien', 'chau duc', 'con dao'
@@ -301,10 +305,18 @@ const OLD_AREA_ALIASES: OldAreaAliasRule[] = [
     wards: ['Phường Vũng Tàu', 'Phường Tam Thắng', 'Phường Rạch Dừa', 'Phường Phước Thắng'],
     autoResolveSingle: true,
     note: 'Vũng Tàu thuộc TP Hồ Chí Minh, điểm trung tâm mặc định là Phường Vũng Tàu.'
+  },
+  {
+    patterns: ['san bay tan son nhat', 'tan son nhat', 'tsn'],
+    city: 'TP Hồ Chí Minh',
+    wards: ['Sân Bay Tân Sơn Nhất'],
+    autoResolveSingle: true,
+    note: 'Sân bay Tân Sơn Nhất thuộc TP Hồ Chí Minh.'
   }
 ]
 
 const OLD_WARD_ALIASES: Array<{ keywords: string[], city: string, wards: string[] }> = [
+  { keywords: ['san bay tan son nhat', 'tan son nhat', 'tsn'], city: 'TP Hồ Chí Minh', wards: ['Sân Bay Tân Sơn Nhất'] },
   { keywords: ['vo thi sau', 'p vo thi sau'], city: 'TP Hồ Chí Minh', wards: ['Phường Xuân Hòa'] },
   { keywords: ['da kao', 'dakao', 'ben nghe'], city: 'TP Hồ Chí Minh', wards: ['Phường Sài Gòn', 'Phường Tân Định'] },
   { keywords: ['pham ngu lao', 'nguyen thai binh', 'co giang', 'cau kho', 'nguyen cu trinh'], city: 'TP Hồ Chí Minh', wards: ['Phường Bến Thành', 'Phường Cầu Ông Lãnh'] },

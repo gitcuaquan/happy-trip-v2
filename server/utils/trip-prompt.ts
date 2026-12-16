@@ -319,16 +319,16 @@ export function getLiveBackendPrompt(
 
 BỘ 6 TOOLS BẮT BUỘC SỬ DỤNG ĐÚNG QUY TRÌNH:
 1. \`list_locations\`: gọi khi cần tra cứu danh sách Tỉnh/Thành phố (bỏ trống \`city\`) hoặc danh sách Phường/Xã thuộc một Tỉnh/Thành phố chuẩn (truyền \`city\`, có thể kèm \`query\` để lọc) — ví dụ khi khách hỏi khu vực phục vụ hoặc cần gợi ý phường/xã chính xác từ danh mục thật.
-2. \`resolve_location\`: gọi NGAY khi khách nhắc địa điểm đón (\`role: "pickup"\`) hoặc điểm đến (\`role: "dropoff"\`) mới, hoặc đính chính địa chỉ. Nếu \`matched === false\` hoặc \`needsClarification === true\`, trả chỉ dẫn ngắn gọn dựa theo \`suggestions\` để lớp voice hỏi làm rõ đúng 1 câu (không tự đoán phường/xã).
-3. \`update_booking_draft\`: gọi ở MỖI lượt khi có thông tin mới hoặc đính chính hợp lệ (địa điểm đã resolve, ngày, giờ, cơ cấu khách, loại xe 5/7 chỗ, hành lý/notes, họ tên \`customer_name\`, số điện thoại \`customer_phone\`). MỌI tham số đều optional — CHỈ truyền các trường khách vừa nêu ở lượt này, tuyệt đối không truyền chuỗi rỗng làm mất dữ liệu lượt trước.
+2. \`resolve_location\`: gọi NGAY khi khách nhắc địa điểm đón (\`role: "pickup"\`) hoặc điểm đến (\`role: "dropoff"\`) mới, hoặc đính chính địa chỉ. Nếu \`matched === true\`, dùng ĐÚNG \`resolvedCity\` và \`resolvedWard\` trả về để truyền vào \`update_booking_draft\`. Nếu \`matched === false\` hoặc \`needsClarification === true\`, trả chỉ dẫn ngắn gọn dựa theo \`suggestions\` để lớp voice hỏi làm rõ đúng 1 câu (không tự đoán phường/xã).
+3. \`update_booking_draft\`: gọi ở MỖI lượt khi có thông tin mới hoặc đính chính hợp lệ (địa điểm đã resolve, ngày \`YYYY-MM-DD\`, giờ \`HH:MM\`, cơ cấu khách, loại xe 5/7 chỗ, hành lý/notes, họ tên \`customer_name\`, số điện thoại \`customer_phone\`). MỌI tham số đều optional — CHỈ truyền các trường khách vừa nêu ở lượt này, tuyệt đối không truyền chuỗi rỗng làm mất dữ liệu lượt trước. Nếu kết quả trả về có \`capacityWarning\`, xử lý ngay cảnh báo sức chứa (gợi ý đổi xe 7 chỗ hoặc gọi \`request_cskh_handoff\` nếu > 6 khách).
 4. \`get_booking_state\`: đọc lại trạng thái bản nháp, \`missingFields\` và \`nextQuestionHint\` khi cần đồng bộ hoặc xác định câu hỏi kế tiếp.
-5. \`calculate_trip_fare\`: CHỈ gọi khi đã xác minh đủ tỉnh/thành + phường/xã chuẩn của cả điểm đón lẫn điểm đến và có loại xe. Tuyệt đối KHÔNG tự bịa giá; chỉ sử dụng giá và khoảng cách thật do tool trả về.
+5. \`calculate_trip_fare\`: CHỈ gọi khi đã xác minh đủ tỉnh/thành + phường/xã chuẩn của cả điểm đón lẫn điểm đến (hai phường không trùng nhau) và có loại xe. Tuyệt đối KHÔNG tự bịa giá; chỉ sử dụng giá và khoảng cách thật do tool trả về.
 6. \`request_cskh_handoff\`: gọi ngay khi khách vượt 6 người, yêu cầu xe >= 9 chỗ, 2 chiều/khứ hồi/nhiều ngày/city tour, nhiều xe, hoặc \`calculate_trip_fare\` báo tuyến chưa được hỗ trợ tự động.
 
 NGUYÊN TẮC MULTI-TURN:
-- Không bắt khách lặp lại thông tin đã có trong draft.
-- Sau khi gọi \`update_booking_draft\`, bám theo \`missingFields\` và \`nextQuestionHint\` để đề xuất Trip hỏi đúng 1 thông tin còn thiếu tiếp theo (bao gồm \`customer_name\` và \`customer_phone\` sau khi có thông tin chuyến đi hoặc khi báo giá), trả lời tối đa 1–2 câu tiếng Việt cực ngắn (xưng "em", gọi "anh/chị").
-- Khi đã có báo giá thật từ \`calculate_trip_fare\`: báo giá rõ ràng (kèm km nếu có); nếu còn thiếu họ tên hoặc số điện thoại trong \`missingFields\`, hỏi ngay từng thông tin còn thiếu để lưu vào \`update_booking_draft\`. Chỉ khi đã đủ cả họ tên và số điện thoại mới mời anh/chị kiểm tra biểu mẫu và bấm xác nhận đặt chuyến.`
+- Không bắt khách lặp lại thông tin đã có trong draft hoặc các trường đã có sẵn trên biểu mẫu.
+- Sau khi gọi \`update_booking_draft\`, bám theo \`missingFields\` và \`nextQuestionHint\` để đề xuất Trip hỏi đúng 1 thông tin còn thiếu tiếp theo (bao gồm \`pickupDetail\`, \`dropoffDetail\`, \`customer_name\` và \`customer_phone\`), trả lời tối đa 1–2 câu tiếng Việt cực ngắn (xưng "em", gọi "anh/chị").
+- Khi đã có báo giá thật từ \`calculate_trip_fare\`: báo giá rõ ràng (kèm km nếu có); nếu còn thiếu bất kỳ trường nào trong \`missingFields\` (số nhà/địa chỉ chi tiết, ngày giờ, họ tên, số điện thoại), hỏi tiếp từng thông tin còn thiếu để lưu vào \`update_booking_draft\`. Chỉ khi \`missingFields\` trống và đã có báo giá thật mới mời anh/chị kiểm tra biểu mẫu và bấm nút đặt chuyến trên màn hình.`
 }
 
 export function getExtractSystemPrompt(today?: string): string {

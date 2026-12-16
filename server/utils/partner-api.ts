@@ -229,9 +229,9 @@ export async function calculatePartnerOrder(payload: PartnerCalculatePayload): P
   let previewList: Array<Record<string, unknown>> = []
   let lastErrorMessage = ''
 
-  // 1. Gọi POST /api/integration-partner/calculate
-  try {
-    const calcRes = await partnerFetch<{
+  // Gọi song song /api/integration-partner/calculate và /api/order/preview-v2 để giảm độ trễ cho Realtime Voice
+  const [calcSettlement, previewSettlement] = await Promise.allSettled([
+    partnerFetch<{
       data?: { price_guest?: number, price_guest_after?: number, distance?: number, duration?: number }
       message?: string
       success?: boolean
@@ -253,32 +253,8 @@ export async function calculatePartnerOrder(payload: PartnerCalculatePayload): P
           id_service: serviceId
         }
       }
-    )
-
-    const priceAfter = calcRes?.data?.price_guest_after
-    const priceBefore = calcRes?.data?.price_guest
-    if (typeof priceAfter === 'number' && priceAfter > 0) {
-      calculatedPrice = priceAfter
-      originalPrice = typeof priceBefore === 'number' && priceBefore > 0 ? priceBefore : priceAfter
-    } else if (typeof priceBefore === 'number' && priceBefore > 0) {
-      calculatedPrice = priceBefore
-      originalPrice = priceBefore
-    }
-
-    if (typeof calcRes?.data?.distance === 'number' && calcRes.data.distance > 0) {
-      calculatedDistance = calcRes.data.distance
-    }
-    if (typeof calcRes?.data?.duration === 'number' && calcRes.data.duration > 0) {
-      calculatedDuration = calcRes.data.duration
-    }
-  } catch (err) {
-    lastErrorMessage = err instanceof Error ? err.message : String(err)
-    console.warn('[PartnerAPI] /api/integration-partner/calculate warning:', lastErrorMessage)
-  }
-
-  // 2. Gọi /api/order/preview-v2 để lấy danh sách gói cước và khoảng cách thật
-  try {
-    const previewRes = await partnerFetch<Array<Record<string, unknown>>>(
+    ),
+    partnerFetch<Array<Record<string, unknown>>>(
       `${baseUrl}/api/order/preview-v2`,
       {
         method: 'POST',
@@ -297,7 +273,35 @@ export async function calculatePartnerOrder(payload: PartnerCalculatePayload): P
         }
       }
     )
+  ])
 
+  if (calcSettlement.status === 'fulfilled') {
+    const calcRes = calcSettlement.value
+    const priceAfter = calcRes?.data?.price_guest_after
+    const priceBefore = calcRes?.data?.price_guest
+    if (typeof priceAfter === 'number' && priceAfter > 0) {
+      calculatedPrice = priceAfter
+      originalPrice = typeof priceBefore === 'number' && priceBefore > 0 ? priceBefore : priceAfter
+    } else if (typeof priceBefore === 'number' && priceBefore > 0) {
+      calculatedPrice = priceBefore
+      originalPrice = priceBefore
+    }
+
+    if (typeof calcRes?.data?.distance === 'number' && calcRes.data.distance > 0) {
+      calculatedDistance = calcRes.data.distance
+    }
+    if (typeof calcRes?.data?.duration === 'number' && calcRes.data.duration > 0) {
+      calculatedDuration = calcRes.data.duration
+    }
+  } else {
+    lastErrorMessage = calcSettlement.reason instanceof Error
+      ? calcSettlement.reason.message
+      : String(calcSettlement.reason)
+    console.warn('[PartnerAPI] /api/integration-partner/calculate warning:', lastErrorMessage)
+  }
+
+  if (previewSettlement.status === 'fulfilled') {
+    const previewRes = previewSettlement.value
     if (Array.isArray(previewRes)) {
       previewList = previewRes
       const match = previewRes.find(p => p.id_service === serviceId) || previewRes[0]
@@ -320,8 +324,10 @@ export async function calculatePartnerOrder(payload: PartnerCalculatePayload): P
         }
       }
     }
-  } catch (err) {
-    const previewErr = err instanceof Error ? err.message : String(err)
+  } else {
+    const previewErr = previewSettlement.reason instanceof Error
+      ? previewSettlement.reason.message
+      : String(previewSettlement.reason)
     if (!lastErrorMessage) lastErrorMessage = previewErr
     console.warn('[PartnerAPI] preview-v2 warning:', previewErr)
   }

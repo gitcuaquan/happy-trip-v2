@@ -26,8 +26,8 @@ export default defineEventHandler(async (event) => {
   let destDistrict = normalizeWardName(sanitized.dropoffWard)
   const destAddress = sanitized.dropoffDetail || 'LH'
 
-  // Thử đối chiếu với catalog thật nếu thiếu hoặc là địa danh alias (vd Vũng Tàu)
-  if ((!depCity || !depDistrict) && (sanitized.pickupArea || sanitized.pickupWard)) {
+  // Luôn ưu tiên đối chiếu với catalog thật để map chuẩn tên tỉnh/phường (kể cả phường cũ sau sáp nhập)
+  if (sanitized.pickupArea || sanitized.pickupWard) {
     try {
       const resolvedPickup = await resolveLocation({
         role: 'pickup',
@@ -40,11 +40,11 @@ export default defineEventHandler(async (event) => {
         depDistrict = resolvedPickup.resolvedWard
       }
     } catch {
-      // Giữ nguyên kiểm tra thiếu địa chỉ bên dưới nếu không tải được catalog
+      // Giữ giá trị đã chuẩn hóa nếu tạm không tải được catalog
     }
   }
 
-  if ((!destCity || !destDistrict) && (sanitized.dropoffArea || sanitized.dropoffWard)) {
+  if (sanitized.dropoffArea || sanitized.dropoffWard) {
     try {
       const resolvedDropoff = await resolveLocation({
         role: 'dropoff',
@@ -57,12 +57,24 @@ export default defineEventHandler(async (event) => {
         destDistrict = resolvedDropoff.resolvedWard
       }
     } catch {
-      // Giữ nguyên kiểm tra thiếu địa chỉ bên dưới nếu không tải được catalog
+      // Giữ giá trị đã chuẩn hóa nếu tạm không tải được catalog
     }
   }
 
   if (!depCity || !depDistrict || !destCity || !destDistrict) {
     const errorMsg = 'Thiếu thông tin tỉnh/thành phố hoặc phường/xã của điểm đón và điểm đến để tính giá.'
+    throw createError({
+      statusCode: 400,
+      statusMessage: errorMsg,
+      data: {
+        supported: false,
+        error: errorMsg
+      }
+    })
+  }
+
+  if (depCity === destCity && depDistrict === destDistrict) {
+    const errorMsg = 'Phường/xã điểm đón và điểm đến đang trùng nhau. Vui lòng chọn khác phường/xã để tính giá.'
     throw createError({
       statusCode: 400,
       statusMessage: errorMsg,

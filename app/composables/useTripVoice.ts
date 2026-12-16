@@ -7,6 +7,15 @@ export type VoiceServerMode = 'live' | 'checking' | 'error'
 export type VoiceErrorKind = 'not_configured' | 'auth' | 'rate_limited' | 'connection'
 export type SessionEndedReason = 'timeout' | 'disconnected' | null
 
+export interface TranscriptMessage {
+  id: string
+  role: 'user' | 'assistant'
+  text: string
+  timestamp: string
+  isFinal: boolean
+  itemId?: string
+}
+
 export interface ResumeSessionContext {
   bookingForm?: Record<string, unknown>
   missingFields?: string[]
@@ -41,14 +50,20 @@ export function useTripVoice(options?: {
   const canResumeSession = ref(false)
   const sessionEndedReason = ref<SessionEndedReason>(null)
 
-  // Transcript hội thoại
+  // Transcript hội thoại (tách từng lượt nói thành 1 block riêng)
+  const transcriptMessages = ref<TranscriptMessage[]>([])
   const userTranscript = ref('')
   const assistantTranscript = ref('')
   const inputParts = ref<string[]>([])
   const outputParts = ref<string[]>([])
+  let transcriptSeq = 0
+  let activeUserTurn: { id: string, itemId?: string } | null = null
+  let activeAssistantTurn: { id: string, itemId?: string } | null = null
 
   // Sự kiện chuyển CSKH phát sinh từ tool call (khi UI lắng nghe)
   const cskhHandoffEvent = ref<Record<string, unknown> | null>(null)
+  const activeToolName = ref<string | null>(null)
+  let activeToolCount = 0
 
   // Âm thanh và visualizer
   const audioLevel = ref(0)
@@ -77,7 +92,11 @@ export function useTripVoice(options?: {
 
   let animationFrameId: number | null = null
   let sessionTimer: ReturnType<typeof setTimeout> | null = null
+  let countdownInterval: ReturnType<typeof setInterval> | null = null
+  let sessionEndsAt = 0
   const MAX_SESSION_MS = 180000 // Tối đa 3 phút mỗi phiên
+  const sessionDurationSeconds = Math.floor(MAX_SESSION_MS / 1000)
+  const remainingSeconds = ref<number>(sessionDurationSeconds)
 
   // WebRTC & DataChannel
   let pc: RTCPeerConnection | null = null
@@ -523,6 +542,9 @@ export function useTripVoice(options?: {
     const args = parseToolArgs(rawArgs)
     let output: unknown
 
+    activeToolCount++
+    activeToolName.value = name
+
     try {
       if (activeToolHandler) {
         output = await activeToolHandler(name, args)
@@ -554,6 +576,11 @@ export function useTripVoice(options?: {
         ok: false,
         error: detail?.data?.message || detail?.statusMessage || detail?.message || `Lỗi thực thi tool ${name}`
       }
+    } finally {
+      activeToolCount = Math.max(0, activeToolCount - 1)
+      if (activeToolCount === 0) {
+        activeToolName.value = null
+      }
     }
 
     if (!dc || dc.readyState !== 'open') return
@@ -574,11 +601,131 @@ export function useTripVoice(options?: {
     })
   }
 
+  const formatTurnTime = () => {
+    const now = new Date()
+    return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+  }
+
+  const syncSummaryTranscripts = () => {
+    const latestUser = [...transcriptMessages.value].reverse().find(m => m.role === 'user')
+    const latestAssistant = [...transcriptMessages.value].reverse().find(m => m.role === 'assistant')
+    userTranscript.value = latestUser ? latestUser.text.trim().slice(-800) : ''
+    assistantTranscript.value = latestAssistant ? latestAssistant.text.trim().slice(-800) : ''
+  }
+
+  const finalizeTurn = (role: 'user' | 'assistant', finalText?: string, itemId?: string) => {
+    const activeTurn = role === 'user' ? activeUserTurn : activeAssistantTurn
+    let target = itemId
+      ? [...transcriptMessages.value].reverse().find(m => m.role === role && m.itemId === itemId)
+      : undefined
+    if (!target && activeTurn) {
+      target = transcriptMessages.value.find(m => m.id === activeTurn.id)
+    }
+
+    const cleanFinal = typeof finalText === 'string' ? finalText.trim() : ''
+    if (target) {
+      if (cleanFinal) target.text = cleanFinal
+      target.isFinal = true
+      if (!target.text.trim()) {
+        transcriptMessages.value = transcriptMessages.value.filter(m => m.id !== target!.id)
+      }
+    } else if (cleanFinal) {
+      transcriptMessages.value.push({
+        id: `${role}_${++transcriptSeq}`,
+        role,
+        text: cleanFinal,
+        timestamp: formatTurnTime(),
+        isFinal: true,
+        itemId
+      })
+    }
+
+    if (role === 'user') activeUserTurn = null
+    else activeAssistantTurn = null
+    syncSummaryTranscripts()
+  }
+
+  const appendTurnDelta = (role: 'user' | 'assistant', delta: string, itemId?: string) => {
+    if (!delta) return
+
+    // Đóng lượt nói của phía còn lại nếu vẫn đang mở
+    if (role === 'user' && activeAssistantTurn) {
+      finalizeTurn('assistant')
+    } else if (role === 'assistant' && activeUserTurn) {
+      finalizeTurn('user')
+    }
+
+    const activeTurn = role === 'user' ? activeUserTurn : activeAssistantTurn
+    const shouldStartNew = !activeTurn
+      || (Boolean(itemId) && Boolean(activeTurn.itemId) && activeTurn.itemId !== itemId)
+
+    if (shouldStartNew) {
+      if (activeTurn) {
+        finalizeTurn(role)
+      }
+      const newId = `${role}_${++transcriptSeq}`
+      const msg: TranscriptMessage = {
+        id: newId,
+        role,
+        text: delta,
+        timestamp: formatTurnTime(),
+        isFinal: false,
+        itemId
+      }
+      transcriptMessages.value.push(msg)
+      if (role === 'user') activeUserTurn = { id: newId, itemId }
+      else activeAssistantTurn = { id: newId, itemId }
+    } else if (activeTurn) {
+      const existing = transcriptMessages.value.find(m => m.id === activeTurn.id)
+      if (existing) {
+        existing.text += delta
+        if (itemId && !existing.itemId) existing.itemId = itemId
+      }
+    }
+
+    syncSummaryTranscripts()
+  }
+
+  const clearTranscript = () => {
+    transcriptMessages.value = []
+    inputParts.value = []
+    outputParts.value = []
+    userTranscript.value = ''
+    assistantTranscript.value = ''
+    activeUserTurn = null
+    activeAssistantTurn = null
+  }
+
+  const stopSessionCountdown = () => {
+    if (countdownInterval) {
+      clearInterval(countdownInterval)
+      countdownInterval = null
+    }
+    sessionEndsAt = 0
+  }
+
+  const startSessionCountdown = () => {
+    stopSessionCountdown()
+    sessionEndsAt = Date.now() + MAX_SESSION_MS
+    remainingSeconds.value = sessionDurationSeconds
+    countdownInterval = setInterval(() => {
+      if (!sessionEndsAt) return
+      const left = Math.max(0, Math.ceil((sessionEndsAt - Date.now()) / 1000))
+      remainingSeconds.value = left
+      if (left <= 0) {
+        stopSessionCountdown()
+      }
+    }, 1000)
+  }
+
   /**
    * Xử lý sự kiện nhận từ OpenAI Live WebRTC DataChannel
    */
   const handleLiveEvent = (e: Record<string, unknown>) => {
     const eventType = String(e.type || '')
+    const itemId = typeof e.item_id === 'string'
+      ? e.item_id
+      : (typeof e.response_id === 'string' ? e.response_id : undefined)
 
     if (eventType === 'session.started' || eventType === 'session.created') {
       isConnected.value = true
@@ -589,13 +736,33 @@ export function useTripVoice(options?: {
       return
     }
 
+    if (eventType === 'input_audio_buffer.speech_started') {
+      if (activeUserTurn) finalizeTurn('user')
+      if (activeAssistantTurn) finalizeTurn('assistant')
+      return
+    }
+
     if (
       (eventType === 'session.input_transcript.delta' || eventType === 'conversation.item.input_audio_transcription.delta')
       && typeof e.delta === 'string'
     ) {
       inputParts.value.push(e.delta)
-      userTranscript.value = inputParts.value.join('').slice(-800)
+      appendTurnDelta('user', e.delta, itemId)
       emitSpeechDelta(e.delta)
+      return
+    }
+
+    if (
+      eventType === 'session.input_transcript.done'
+      || eventType === 'conversation.item.input_audio_transcription.completed'
+    ) {
+      const fullText = typeof e.transcript === 'string' ? e.transcript : undefined
+      finalizeTurn('user', fullText, itemId)
+      return
+    }
+
+    if (eventType === 'response.created') {
+      if (activeAssistantTurn) finalizeTurn('assistant')
       return
     }
 
@@ -606,7 +773,18 @@ export function useTripVoice(options?: {
       && typeof e.delta === 'string'
     ) {
       outputParts.value.push(e.delta)
-      assistantTranscript.value = outputParts.value.join('').slice(-800)
+      appendTurnDelta('assistant', e.delta, itemId)
+      return
+    }
+
+    if (
+      eventType === 'session.output_transcript.done'
+      || eventType === 'response.output_audio_transcript.done'
+      || eventType === 'response.audio_transcript.done'
+      || eventType === 'response.done'
+    ) {
+      const fullText = typeof e.transcript === 'string' ? e.transcript : undefined
+      finalizeTurn('assistant', fullText, itemId)
       return
     }
 
@@ -752,6 +930,12 @@ export function useTripVoice(options?: {
       clearTimeout(sessionTimer)
       sessionTimer = null
     }
+    stopSessionCountdown()
+    if (reason === 'timeout') {
+      remainingSeconds.value = 0
+    }
+    if (activeUserTurn) finalizeTurn('user')
+    if (activeAssistantTurn) finalizeTurn('assistant')
 
     clearVoiceError()
     handledCallIds.clear()
@@ -764,11 +948,12 @@ export function useTripVoice(options?: {
 
     if (!preserveTranscript) {
       cskhHandoffEvent.value = null
-      inputParts.value = []
-      outputParts.value = []
-      userTranscript.value = ''
-      assistantTranscript.value = ''
+      clearTranscript()
+    } else {
+      if (activeUserTurn) finalizeTurn('user')
+      if (activeAssistantTurn) finalizeTurn('assistant')
     }
+    remainingSeconds.value = sessionDurationSeconds
 
     if (permissionStatus.value !== 'granted' || !localStream) {
       const granted = await requestPermissions()
@@ -951,9 +1136,12 @@ export function useTripVoice(options?: {
       isConnected.value = true
       isConnecting.value = false
       statusMessage.value = 'Trip đang lắng nghe 🎙️ (OpenAI Live)'
+      startSessionCountdown()
       sendResumeContextIfReady()
 
       sessionTimer = setTimeout(() => {
+        remainingSeconds.value = 0
+        stopSessionCountdown()
         statusMessage.value = 'Phiên Live kết thúc sau 3 phút. Nhấn "Tiếp tục phiên" để trò chuyện tiếp.'
         endSession('timeout')
       }, MAX_SESSION_MS)
@@ -1012,6 +1200,12 @@ export function useTripVoice(options?: {
       clearTimeout(sessionTimer)
       sessionTimer = null
     }
+    stopSessionCountdown()
+    if (reason === 'timeout') {
+      remainingSeconds.value = 0
+    }
+    if (activeUserTurn) finalizeTurn('user')
+    if (activeAssistantTurn) finalizeTurn('assistant')
 
     handledCallIds.clear()
 
@@ -1163,18 +1357,23 @@ export function useTripVoice(options?: {
     clearVoiceError,
 
     // Dữ liệu lời nói, Visualizer & Handoff
+    transcriptMessages,
     userTranscript,
     assistantTranscript,
+    remainingSeconds,
+    sessionDurationSeconds,
     audioLevel,
     waveformData,
     speakerMode,
     isTtsPlaying,
     cskhHandoffEvent,
+    activeToolName,
 
     // Hành động
     startSession,
     resumeSession,
     stopSession,
+    clearTranscript,
     toggleMute,
     sendManualUpdate,
     speakTrip,
