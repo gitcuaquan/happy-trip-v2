@@ -190,7 +190,8 @@ const endVoiceBootstrap = () => {
 
 const showConnectingSkeleton = computed(() =>
   voice.permissionStatus.value === 'granted'
-  && isVoiceBootstrapping.value
+  && voice.isConnecting.value
+  && !voice.isConnected.value
   && !isManualEntry.value
   && !showOtpStep.value
   && !orderSuccessData.value
@@ -204,6 +205,13 @@ watch(
 )
 
 watch(
+  () => voice.isConnecting.value,
+  (connecting) => {
+    if (!connecting) endVoiceBootstrap()
+  }
+)
+
+watch(
   () => voice.voiceError.value,
   (err) => {
     if (err) endVoiceBootstrap()
@@ -213,13 +221,21 @@ watch(
 const startVoiceFromManual = async () => {
   isManualEntry.value = false
   beginVoiceBootstrap()
-  await voice.startSession()
+  try {
+    await voice.startSession()
+  } finally {
+    endVoiceBootstrap()
+  }
 }
 
 const resumeVoiceSession = async () => {
   isManualEntry.value = false
   beginVoiceBootstrap()
-  await voice.resumeSession(sync.getResumeContext())
+  try {
+    await voice.resumeSession(sync.getResumeContext())
+  } finally {
+    endVoiceBootstrap()
+  }
 }
 
 const useManualEntry = () => {
@@ -1360,6 +1376,20 @@ const handleClose = () => {
                 </div>
 
                 <div
+                  v-if="voice.audioPlaybackBlocked.value"
+                  class="mt-2.5 flex items-center justify-between gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-800 ring-1 ring-amber-200"
+                >
+                  <span>Trình duyệt đang tạm chặn phát loa tự động.</span>
+                  <button
+                    type="button"
+                    class="cursor-pointer rounded-lg bg-[#ea580c] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#c2410c]"
+                    @click="voice.resumeAudioPlayback"
+                  >
+                    Bật loa ngay
+                  </button>
+                </div>
+
+                <div
                   ref="conversationScrollRef"
                   class="mt-2.5 max-h-56 space-y-2.5 overflow-y-auto pr-1"
                 >
@@ -1424,12 +1454,24 @@ const handleClose = () => {
                     v-else
                     class="rounded-xl bg-white/80 px-3 py-2.5 text-center text-xs text-slate-500 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
                   >
-                    <p class="font-medium text-slate-700">
-                      Đang lắng nghe... Bạn hãy nói lộ trình muốn đi.
-                    </p>
-                    <p class="mt-0.5 text-[11px] text-slate-400">
-                      Ví dụ: "Đón tôi ở Phường Bàn Cờ đi Vũng Tàu sáng mai 7 giờ, xe 5 chỗ"
-                    </p>
+                    <template v-if="voice.isConnected.value">
+                      <p class="font-medium text-slate-700">
+                        Đang lắng nghe... Trip sẽ chào anh/chị ngay hoặc anh/chị có thể nói lộ trình muốn đi.
+                      </p>
+                      <p class="mt-0.5 text-[11px] text-slate-400">
+                        Ví dụ: "Đón tôi ở Phường Bàn Cờ đi Vũng Tàu sáng mai 7 giờ, xe 5 chỗ"
+                      </p>
+                    </template>
+                    <template v-else-if="voice.isConnecting.value">
+                      <p class="font-medium text-slate-700">
+                        Đang kết nối tới Trợ lý Trip...
+                      </p>
+                    </template>
+                    <template v-else>
+                      <p class="font-medium text-slate-700">
+                        Phiên thoại đã dừng. Bấm <strong>Bật trợ lý</strong> để nói tiếp hoặc nhập thông tin bên dưới.
+                      </p>
+                    </template>
                   </div>
                 </div>
               </div>

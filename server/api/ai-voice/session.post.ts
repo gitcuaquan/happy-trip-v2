@@ -74,6 +74,17 @@ export default defineEventHandler(async (event) => {
       session: {
         model: 'gpt-live-1',
         store: false,
+        audio: {
+          output: {
+            voice: 'marin'
+          }
+        },
+        client: {
+          data_channel: {
+            allowed_client_events: 'all',
+            allowed_server_events: 'all'
+          }
+        },
         instructions: getLiveSystemPrompt({ supportedCities }),
         delegation: {
           type: 'responses',
@@ -98,10 +109,13 @@ export default defineEventHandler(async (event) => {
       })
     }
 
+    console.info(`[SessionLiveAPI] Created session ${result.session?.id || 'unknown'} (model=gpt-live-1, voice=marin, cities=${supportedCities.length})`)
+
     const acceptHeader = getHeader(event, 'accept') || ''
     if (acceptHeader.includes('application/json')) {
       return {
         demo: false,
+        sessionId: result.session?.id,
         sdp: answerSdp
       }
     }
@@ -109,14 +123,26 @@ export default defineEventHandler(async (event) => {
     setHeader(event, 'Content-Type', 'application/sdp')
     return answerSdp
   } catch (err: unknown) {
-    const errObj = err as { statusCode?: number, status?: number, statusMessage?: string, message?: string }
-    const message = errObj?.statusMessage || errObj?.message || 'Không thể tạo phiên kết nối AI Voice Live với OpenAI.'
-    console.error('[SessionLiveAPI] Error connecting to OpenAI Live:', message)
+    const errObj = err as {
+      statusCode?: number
+      status?: number
+      statusMessage?: string
+      message?: string
+      code?: string
+      error?: { message?: string, code?: string, type?: string, param?: string }
+    }
+    const detailMsg = errObj?.error?.message || errObj?.statusMessage || errObj?.message || 'Không thể tạo phiên kết nối AI Voice Live với OpenAI.'
+    console.error('[SessionLiveAPI] Error connecting to OpenAI Live:', {
+      status: errObj?.statusCode || errObj?.status,
+      code: errObj?.error?.code || errObj?.code,
+      param: errObj?.error?.param,
+      message: detailMsg
+    })
     const rawStatus = errObj?.statusCode || errObj?.status
     const statusCode = rawStatus && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 502
     throw createError({
       statusCode,
-      statusMessage: message
+      statusMessage: detailMsg
     })
   }
 })

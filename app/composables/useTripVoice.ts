@@ -42,6 +42,7 @@ export function useTripVoice(options?: {
   const isConnecting = ref(false)
   const isStopping = ref(false)
   const isMuted = ref(false)
+  const audioPlaybackBlocked = ref(false)
   const statusMessage = ref('Sẵn sàng kết nối')
 
   // Lỗi kết nối trợ lý AI & trạng thái tiếp tục phiên (không fallback sang Demo)
@@ -101,10 +102,13 @@ export function useTripVoice(options?: {
   // WebRTC & DataChannel
   let pc: RTCPeerConnection | null = null
   let dc: RTCDataChannel | null = null
+  let currentSessionSeq = 0
+  let lastInputEndMs = 0
+  let lastOutputEndMs = 0
   const handledCallIds = new Set<string>()
   let activeToolHandler: VoiceToolHandler | null = options?.onToolCall ?? null
   let resumeContextProvider: (() => ResumeSessionContext) | null = options?.getResumeContext ?? null
-  let onDataChannelOpenCallback: (() => void) | null = null
+  let onSessionReadyCallback: (() => void) | null = null
 
   // Danh sách callbacks lắng nghe transcript mới
   const speechDeltaListeners = new Set<(delta: string, fullTranscript: string) => void>()
@@ -585,8 +589,10 @@ export function useTripVoice(options?: {
 
     if (!dc || dc.readyState !== 'open') return
 
+    console.info(`[useTripVoice] Tool "${name}" completed:`, output)
+
     sendDataChannelEvent({
-      type: 'conversation.item.create',
+      type: 'response.item.create',
       event_id: `tool_out_${Date.now()}`,
       item: {
         type: 'function_call_output',
@@ -718,6 +724,36 @@ export function useTripVoice(options?: {
     }, 1000)
   }
 
+  const resetTurnTracking = () => {
+    lastInputEndMs = 0
+    lastOutputEndMs = 0
+  }
+
+  const dispatchFunctionCallFromPayload = (payload: Record<string, unknown>) => {
+    const payloadType = String(payload.type || '')
+
+    if (payloadType === 'response.function_call_arguments.done') {
+      const callId = String(payload.call_id || '')
+      const name = String(payload.name || '')
+      console.info(`[useTripVoice] Function call args done: ${name} (${callId})`)
+      void executeFunctionCall(callId, name, payload.arguments)
+      return true
+    }
+
+    if (payloadType === 'response.output_item.done') {
+      const item = payload.item as Record<string, unknown> | undefined
+      if (item?.type === 'function_call') {
+        const callId = String(item.call_id || '')
+        const name = String(item.name || '')
+        console.info(`[useTripVoice] Function call item done: ${name} (${callId})`)
+        void executeFunctionCall(callId, name, item.arguments)
+        return true
+      }
+    }
+
+    return false
+  }
+
   /**
    * Xử lý sự kiện nhận từ OpenAI Live WebRTC DataChannel
    */
@@ -728,11 +764,23 @@ export function useTripVoice(options?: {
       : (typeof e.response_id === 'string' ? e.response_id : undefined)
 
     if (eventType === 'session.started' || eventType === 'session.created') {
+      console.info(`[useTripVoice] Live ${eventType}:`, e.session || '')
       isConnected.value = true
       isConnecting.value = false
       mode.value = 'live'
       statusMessage.value = 'Trip đang lắng nghe 🎙️ (OpenAI Live WebRTC)'
-      onDataChannelOpenCallback?.()
+      onSessionReadyCallback?.()
+      return
+    }
+
+    if (eventType === 'session.delegation.created') {
+      if (activeUserTurn) finalizeTurn('user')
+      console.info('[useTripVoice] Delegation created:', e.delegation)
+      return
+    }
+
+    if (eventType === 'info') {
+      console.info('[useTripVoice] Live info:', e.code, e.message)
       return
     }
 
@@ -746,6 +794,12 @@ export function useTripVoice(options?: {
       (eventType === 'session.input_transcript.delta' || eventType === 'conversation.item.input_audio_transcription.delta')
       && typeof e.delta === 'string'
     ) {
+      const startMs = typeof e.start_ms === 'number' ? e.start_ms : undefined
+      const endMs = typeof e.end_ms === 'number' ? e.end_ms : undefined
+      if (startMs !== undefined && lastInputEndMs > 0 && startMs - lastInputEndMs > 1800 && activeUserTurn) {
+        finalizeTurn('user')
+      }
+      if (endMs !== undefined) lastInputEndMs = endMs
       inputParts.value.push(e.delta)
       appendTurnDelta('user', e.delta, itemId)
       emitSpeechDelta(e.delta)
@@ -772,6 +826,12 @@ export function useTripVoice(options?: {
         || eventType === 'response.audio_transcript.delta')
       && typeof e.delta === 'string'
     ) {
+      const startMs = typeof e.start_ms === 'number' ? e.start_ms : undefined
+      const endMs = typeof e.end_ms === 'number' ? e.end_ms : undefined
+      if (startMs !== undefined && lastOutputEndMs > 0 && startMs - lastOutputEndMs > 1800 && activeAssistantTurn) {
+        finalizeTurn('assistant')
+      }
+      if (endMs !== undefined) lastOutputEndMs = endMs
       outputParts.value.push(e.delta)
       appendTurnDelta('assistant', e.delta, itemId)
       return
@@ -788,19 +848,39 @@ export function useTripVoice(options?: {
       return
     }
 
-    if (eventType === 'response.function_call_arguments.done') {
-      const callId = String(e.call_id || '')
-      const name = String(e.name || '')
-      void executeFunctionCall(callId, name, e.arguments)
+    // OpenAI Live bọc các sự kiện của Responses delegation bên trong `response.event`
+    if (eventType === 'response.event' && e.event && typeof e.event === 'object') {
+      const inner = e.event as Record<string, unknown>
+      const innerType = String(inner.type || '')
+      if (dispatchFunctionCallFromPayload(inner)) return
+
+      if (innerType === 'response.failed') {
+        const resp = inner.response as { error?: { message?: string, code?: string } } | undefined
+        console.error('[useTripVoice] Delegated response.failed:', resp?.error || inner)
+      }
+      if (innerType === 'response.done' || innerType === 'response.completed') {
+        if (activeAssistantTurn) finalizeTurn('assistant')
+      }
       return
     }
 
-    if (eventType === 'response.output_item.done') {
-      const item = e.item as Record<string, unknown> | undefined
-      if (item?.type === 'function_call') {
-        const callId = String(item.call_id || '')
-        const name = String(item.name || '')
-        void executeFunctionCall(callId, name, item.arguments)
+    if (dispatchFunctionCallFromPayload(e)) return
+
+    if (eventType === 'session.closed') {
+      const reason = String(e.reason || '')
+      console.warn('[useTripVoice] Live session.closed:', reason, e.usage || '')
+      if (reason === 'expired') {
+        statusMessage.value = 'Phiên Live kết thúc sau 3 phút. Nhấn "Tiếp tục phiên" để trò chuyện tiếp.'
+        endSession('timeout')
+      } else if (reason === 'close_requested') {
+        endSession(null)
+      } else {
+        mode.value = 'error'
+        setVoiceError(
+          'connection',
+          `Phiên kết nối OpenAI Live đã đóng (${reason || 'disconnected'}). Vui lòng bấm "Tiếp tục phiên".`
+        )
+        endSession('disconnected')
       }
       return
     }
@@ -809,8 +889,11 @@ export function useTripVoice(options?: {
       const errObj = (e.error || {}) as Record<string, unknown>
       const code = String(errObj.code || e.code || '')
       const msg = String(errObj.message || e.message || '')
+      const param = String(errObj.param || '')
+      console.error('[useTripVoice] Live event error:', { code, msg, param, clientEventId: e.client_event_id, raw: e })
+
       if (code === 'missing_scope' && msg.toLowerCase().includes('history compaction')) return
-      console.warn('[useTripVoice] Live event error:', code, msg)
+      if (code === 'response_cancel_not_active') return
 
       const signature = `${code} ${msg}`
       const kind: VoiceErrorKind = /rate_limit|quota|429/i.test(signature)
@@ -914,6 +997,47 @@ export function useTripVoice(options?: {
     return parts.join(' ')
   }
 
+  const resumeAudioPlayback = async () => {
+    if (!remoteAudioElement) return
+    try {
+      await remoteAudioElement.play()
+      audioPlaybackBlocked.value = false
+    } catch (err) {
+      console.warn('[useTripVoice] Không thể bật phát âm thanh WebRTC:', err)
+    }
+  }
+
+  const cleanupPeerAndAudio = () => {
+    onSessionReadyCallback = null
+    if (dc) {
+      dc.onopen = null
+      dc.onmessage = null
+      dc.onerror = null
+      dc.onclose = null
+      try { dc.close() } catch { /* noop */ }
+      dc = null
+    }
+    if (pc) {
+      pc.ontrack = null
+      pc.onconnectionstatechange = null
+      pc.oniceconnectionstatechange = null
+      try { pc.close() } catch { /* noop */ }
+      pc = null
+    }
+    if (remoteAudioElement) {
+      remoteAudioElement.pause()
+      remoteAudioElement.srcObject = null
+      if (remoteAudioElement.parentNode) {
+        remoteAudioElement.parentNode.removeChild(remoteAudioElement)
+      }
+      remoteAudioElement = null
+    }
+    remoteStream = null
+    remoteAnalyser = null
+    remoteSource = null
+    audioPlaybackBlocked.value = false
+  }
+
   /**
    * Mở phiên kết nối AI Voice Live qua WebRTC (dùng chung cho startSession và resumeSession).
    * Lỗi server hoặc mất kết nối OpenAI -> báo voiceError rõ ràng và dừng phiên, không fallback Demo.
@@ -924,6 +1048,7 @@ export function useTripVoice(options?: {
   }) => {
     if (isConnected.value || isConnecting.value) return
 
+    const mySeq = ++currentSessionSeq
     const { preserveTranscript, resumeContext = null } = sessionOptions
 
     if (sessionTimer) {
@@ -931,11 +1056,8 @@ export function useTripVoice(options?: {
       sessionTimer = null
     }
     stopSessionCountdown()
-    if (reason === 'timeout') {
-      remainingSeconds.value = 0
-    }
-    if (activeUserTurn) finalizeTurn('user')
-    if (activeAssistantTurn) finalizeTurn('assistant')
+    cleanupPeerAndAudio()
+    resetTurnTracking()
 
     clearVoiceError()
     handledCallIds.clear()
@@ -955,8 +1077,12 @@ export function useTripVoice(options?: {
     }
     remainingSeconds.value = sessionDurationSeconds
 
-    if (permissionStatus.value !== 'granted' || !localStream) {
+    const hasLiveMicTrack = Boolean(
+      localStream && localStream.getAudioTracks().some(t => t.readyState === 'live')
+    )
+    if (permissionStatus.value !== 'granted' || !hasLiveMicTrack) {
       const granted = await requestPermissions()
+      if (mySeq !== currentSessionSeq) return
       if (!granted) {
         isConnecting.value = false
         mode.value = 'error'
@@ -969,6 +1095,14 @@ export function useTripVoice(options?: {
       }
     }
 
+    if (audioContext && audioContext.state === 'suspended') {
+      try {
+        await audioContext.resume()
+      } catch {
+        // bỏ qua nếu trình duyệt chưa cho resume AudioContext
+      }
+    }
+
     statusMessage.value = 'Đang kiểm tra trạng thái máy chủ...'
 
     let serverStatus: Awaited<ReturnType<typeof aiVoiceService.getStatus>> | null = null
@@ -978,6 +1112,7 @@ export function useTripVoice(options?: {
       console.warn('[useTripVoice] Không lấy được trạng thái AI Voice:', statusErr)
       serverStatus = null
     }
+    if (mySeq !== currentSessionSeq) return
 
     if (!serverStatus) {
       isConnected.value = false
@@ -1003,24 +1138,42 @@ export function useTripVoice(options?: {
 
     try {
       statusMessage.value = preserveTranscript ? 'Đang nối lại kết nối WebRTC Live...' : 'Đang thiết lập kết nối WebRTC Live...'
-      pc = new RTCPeerConnection()
+      const peer = new RTCPeerConnection({
+        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+      })
+      pc = peer
 
       if (localStream) {
         localStream.getTracks().forEach((track) => {
-          if (localStream && pc) pc.addTrack(track, localStream)
+          track.enabled = !isMuted.value
+          peer.addTrack(track, localStream!)
         })
       }
 
-      pc.addEventListener('track', (e) => {
-        remoteStream = e.streams[0] || null
+      peer.ontrack = (e) => {
+        if (mySeq !== currentSessionSeq) return
+        remoteStream = e.streams[0] || new MediaStream([e.track])
+        console.info('[useTripVoice] Remote audio track received:', e.track.kind, 'stream tracks:', remoteStream.getTracks().length)
+
         if (!remoteAudioElement) {
-          remoteAudioElement = new Audio()
+          remoteAudioElement = document.createElement('audio')
           remoteAudioElement.autoplay = true
+          remoteAudioElement.setAttribute('playsinline', '')
+          remoteAudioElement.style.display = 'none'
+          if (typeof document !== 'undefined' && document.body) {
+            document.body.appendChild(remoteAudioElement)
+          }
         }
-        if (remoteStream) {
-          remoteAudioElement.srcObject = remoteStream
-          remoteAudioElement.play().catch(err => console.warn('Không thể tự động phát âm thanh:', err))
-        }
+        remoteAudioElement.volume = 1.0
+        remoteAudioElement.srcObject = remoteStream
+        remoteAudioElement.play()
+          .then(() => {
+            audioPlaybackBlocked.value = false
+          })
+          .catch((err) => {
+            console.warn('[useTripVoice] Trình duyệt chặn autoplay âm thanh WebRTC:', err)
+            audioPlaybackBlocked.value = true
+          })
 
         if (audioContext && remoteStream) {
           try {
@@ -1033,49 +1186,66 @@ export function useTripVoice(options?: {
             console.warn('[useTripVoice] Không thể tạo remote analyser:', analyserErr)
           }
         }
-      })
+      }
 
-      pc.addEventListener('connectionstatechange', () => {
-        const state = pc?.connectionState
-        if ((state === 'failed' || state === 'disconnected') && !isStopping.value && (isConnected.value || isConnecting.value)) {
+      peer.onconnectionstatechange = () => {
+        if (mySeq !== currentSessionSeq) return
+        const state = peer.connectionState
+        console.info('[useTripVoice] WebRTC connectionState:', state)
+        if ((state === 'failed' || state === 'disconnected' || state === 'closed') && !isStopping.value && (isConnected.value || isConnecting.value)) {
           mode.value = 'error'
           setVoiceError('connection', 'Mất kết nối WebRTC tới trợ lý AI. Vui lòng bấm "Tiếp tục phiên" để kết nối lại.')
           endSession('disconnected')
         }
-      })
+      }
 
-      dc = pc.createDataChannel('oai-events')
+      peer.oniceconnectionstatechange = () => {
+        if (mySeq !== currentSessionSeq) return
+        console.info('[useTripVoice] WebRTC iceConnectionState:', peer.iceConnectionState)
+      }
 
-      let resumeContextSent = false
-      const sendResumeContextIfReady = () => {
-        if (resumeContextSent || !resumeContext || !dc || dc.readyState !== 'open') return
-        resumeContextSent = true
-        const contextText = buildResumeContextMessage(resumeContext)
+      const dataChannel = peer.createDataChannel('oai-events')
+      dc = dataChannel
+
+      let initialPromptSent = false
+      const sendInitialSessionPrompt = () => {
+        if (initialPromptSent || dataChannel.readyState !== 'open') return
+        initialPromptSent = true
+
+        const text = resumeContext
+          ? buildResumeContextMessage(resumeContext)
+          : '[Khách vừa kết nối cuộc gọi]: Hãy chủ động chào khách ngắn gọn bằng tiếng Việt theo đúng quy tắc: "Dạ em chào anh chị! Anh/chị đi từ đâu đến đâu để em báo giá ạ?"'
+
+        console.info(`[useTripVoice] Sending ${resumeContext ? 'resume context' : 'opening greeting'} via response.item.create + response.create`)
+
         sendDataChannelEvent({
-          type: 'conversation.item.create',
-          event_id: `resume_ctx_${Date.now()}`,
+          type: 'response.item.create',
+          event_id: `${resumeContext ? 'resume_ctx' : 'greet_ctx'}_${Date.now()}`,
           item: {
             type: 'message',
             role: 'user',
             content: [
               {
                 type: 'input_text',
-                text: contextText
+                text
               }
             ]
           }
         })
         sendDataChannelEvent({
           type: 'response.create',
-          event_id: `resp_resume_${Date.now()}`
+          event_id: `${resumeContext ? 'resp_resume' : 'resp_greet'}_${Date.now()}`
         })
       }
-      onDataChannelOpenCallback = resumeContext ? sendResumeContextIfReady : null
 
-      dc.addEventListener('open', () => {
-        sendResumeContextIfReady()
-      })
-      dc.addEventListener('message', (ev) => {
+      onSessionReadyCallback = sendInitialSessionPrompt
+
+      dataChannel.onopen = () => {
+        if (mySeq !== currentSessionSeq) return
+        console.info('[useTripVoice] DataChannel oai-events opened')
+      }
+      dataChannel.onmessage = (ev) => {
+        if (mySeq !== currentSessionSeq) return
         try {
           const parsed = JSON.parse(ev.data)
           if (parsed && typeof parsed === 'object') {
@@ -1084,45 +1254,59 @@ export function useTripVoice(options?: {
         } catch {
           // bỏ qua frame không phải JSON
         }
-      })
-      dc.addEventListener('error', () => {
+      }
+      dataChannel.onerror = (ev) => {
+        if (mySeq !== currentSessionSeq) return
+        console.error('[useTripVoice] DataChannel error:', ev)
         if (!isStopping.value && (isConnected.value || isConnecting.value)) {
           mode.value = 'error'
-          setVoiceError('connection', 'Lỗi kênh dữ liệu OpenAI Realtime. Vui lòng bấm "Tiếp tục phiên".')
+          setVoiceError('connection', 'Lỗi kênh dữ liệu OpenAI Live. Vui lòng bấm "Tiếp tục phiên".')
           endSession('disconnected')
         }
-      })
-      dc.addEventListener('close', () => {
-        if (!isStopping.value && isConnected.value) {
+      }
+      dataChannel.onclose = () => {
+        if (mySeq !== currentSessionSeq) return
+        console.warn('[useTripVoice] DataChannel closed')
+        if (!isStopping.value && (isConnected.value || isConnecting.value)) {
           mode.value = 'error'
           setVoiceError('connection', 'Kết nối với trợ lý AI đã bị ngắt. Vui lòng bấm "Tiếp tục phiên".')
           endSession('disconnected')
         }
-      })
+      }
 
-      const offer = await pc.createOffer()
-      await pc.setLocalDescription(offer)
+      const offer = await peer.createOffer()
+      await peer.setLocalDescription(offer)
 
-      await new Promise<void>((resolve, reject) => {
-        if (!pc || pc.iceGatheringState === 'complete') return resolve()
-        const timeout = setTimeout(() => {
-          if (pc) pc.removeEventListener('icegatheringstatechange', onChange)
-          reject(new Error('Hết thời gian chờ kết nối ICE'))
-        }, 12000)
-
-        function onChange() {
-          if (pc?.iceGatheringState === 'complete') {
-            clearTimeout(timeout)
-            pc?.removeEventListener('icegatheringstatechange', onChange)
-            resolve()
-          }
+      await new Promise<void>((resolve) => {
+        if (peer.iceGatheringState === 'complete') {
+          resolve()
+          return
         }
-        pc.addEventListener('icegatheringstatechange', onChange)
+        let settled = false
+        const finish = () => {
+          if (settled) return
+          settled = true
+          clearTimeout(timeout)
+          peer.removeEventListener('icegatheringstatechange', onChange)
+          peer.removeEventListener('icecandidate', onCandidate)
+          resolve()
+        }
+        const timeout = setTimeout(finish, 2500)
+        function onChange() {
+          if (peer.iceGatheringState === 'complete') finish()
+        }
+        function onCandidate(ev: RTCPeerConnectionIceEvent) {
+          if (!ev.candidate) finish()
+        }
+        peer.addEventListener('icegatheringstatechange', onChange)
+        peer.addEventListener('icecandidate', onCandidate)
       })
+      if (mySeq !== currentSessionSeq) return
 
-      statusMessage.value = 'Đang bắt tay với OpenAI Realtime...'
-      const sdpBody = pc.localDescription?.sdp || ''
+      statusMessage.value = 'Đang bắt tay với OpenAI Live...'
+      const sdpBody = peer.localDescription?.sdp || ''
       const sessionResult = await aiVoiceService.createSession(sdpBody)
+      if (mySeq !== currentSessionSeq) return
 
       if (sessionResult.demo || !sessionResult.sdp) {
         throw Object.assign(
@@ -1131,37 +1315,29 @@ export function useTripVoice(options?: {
         )
       }
 
-      await pc.setRemoteDescription({ type: 'answer', sdp: sessionResult.sdp })
+      await peer.setRemoteDescription({ type: 'answer', sdp: sessionResult.sdp })
+      if (mySeq !== currentSessionSeq) return
+
       mode.value = 'live'
       isConnected.value = true
       isConnecting.value = false
       statusMessage.value = 'Trip đang lắng nghe 🎙️ (OpenAI Live)'
       startSessionCountdown()
-      sendResumeContextIfReady()
 
       sessionTimer = setTimeout(() => {
+        if (mySeq !== currentSessionSeq) return
         remainingSeconds.value = 0
         stopSessionCountdown()
         statusMessage.value = 'Phiên Live kết thúc sau 3 phút. Nhấn "Tiếp tục phiên" để trò chuyện tiếp.'
         endSession('timeout')
       }, MAX_SESSION_MS)
     } catch (err: unknown) {
+      if (mySeq !== currentSessionSeq) return
       const detail = (err || {}) as { message?: string }
-      console.warn('[useTripVoice] Lỗi kết nối OpenAI Live:', detail.message || err)
-      onDataChannelOpenCallback = null
-      try {
-        dc?.close()
-      } catch {
-        // bỏ qua khi DataChannel đã đóng
-      }
-      try {
-        pc?.close()
-      } catch {
-        // bỏ qua khi PeerConnection đã đóng
-      }
-      pc = null
-      dc = null
+      console.error('[useTripVoice] Lỗi kết nối OpenAI Live:', detail.message || err)
+      cleanupPeerAndAudio()
       isConnected.value = false
+      isConnecting.value = false
       mode.value = 'error'
 
       const described = describeSessionError(err)
@@ -1194,7 +1370,7 @@ export function useTripVoice(options?: {
   const endSession = (reason: SessionEndedReason = null) => {
     if (isStopping.value) return
     isStopping.value = true
-    onDataChannelOpenCallback = null
+    currentSessionSeq++
 
     if (sessionTimer) {
       clearTimeout(sessionTimer)
@@ -1217,20 +1393,8 @@ export function useTripVoice(options?: {
       // bỏ qua khi DataChannel đã đóng
     }
 
-    setTimeout(() => {
-      try { dc?.close() } catch { /* noop */ }
-      try { pc?.close() } catch { /* noop */ }
-      pc = null
-      dc = null
-    }, 150)
-
+    cleanupPeerAndAudio()
     stopAssistantPlayback()
-
-    if (remoteAudioElement) {
-      remoteAudioElement.pause()
-      remoteAudioElement.srcObject = null
-      remoteAudioElement = null
-    }
 
     isConnected.value = false
     isConnecting.value = false
@@ -1291,8 +1455,8 @@ export function useTripVoice(options?: {
   }
 
   /**
-   * Gửi thông tin người dùng vừa tự sửa tay + danh sách missingFields mới sang OpenAI Realtime
-   * theo chuẩn conversation.item.create
+   * Gửi thông tin người dùng vừa tự sửa tay + danh sách missingFields mới sang OpenAI Live
+   * theo chuẩn response.item.create
    */
   const sendManualUpdate = (changes: Record<string, string>, missingFields?: string[]) => {
     if (!isConnected.value || !dc || dc.readyState !== 'open') return
@@ -1311,7 +1475,7 @@ export function useTripVoice(options?: {
     }
 
     sendDataChannelEvent({
-      type: 'conversation.item.create',
+      type: 'response.item.create',
       event_id: 'manual_' + Date.now(),
       item: {
         type: 'message',
@@ -1349,12 +1513,14 @@ export function useTripVoice(options?: {
     isConnecting,
     isStopping,
     isMuted,
+    audioPlaybackBlocked,
     statusMessage,
     voiceError,
     voiceErrorKind,
     canResumeSession,
     sessionEndedReason,
     clearVoiceError,
+    resumeAudioPlayback,
 
     // Dữ liệu lời nói, Visualizer & Handoff
     transcriptMessages,
