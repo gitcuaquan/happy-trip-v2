@@ -1565,7 +1565,7 @@ export function useTripVoice(options?: {
 
         const text = resumeContext
           ? buildResumeContextMessage(resumeContext)
-          : '[Khách vừa kết nối cuộc gọi]: Hãy chủ động chào khách ngắn gọn bằng tiếng Việt theo đúng quy tắc: "Dạ em chào anh chị! Anh/chị đi từ đâu đến đâu để em báo giá ạ?"'
+          : '[Hệ thống - Khách vừa kết nối cuộc gọi, chưa nói gì]: Hãy nói thẳng lời chào bằng tiếng Việt ngay lập tức. TUYỆT ĐỐI KHÔNG gọi delegation hay bất kỳ tool nào (không gọi list_locations), KHÔNG nói tiếng Anh hay câu đệm. Chỉ nói đúng một câu: "Dạ em chào anh chị! Anh/chị đi từ đâu đến đâu để em báo giá ạ?"'
 
         console.info(`[useTripVoice] Sending ${resumeContext ? 'resume context' : 'opening greeting'} via response.item.create + response.create`)
         recordDiagnostic('info', resumeContext ? 'prompt.resume' : 'prompt.greeting', resumeContext ? 'Gửi ngữ cảnh khôi phục phiên' : 'Gửi lệnh kích hoạt lời chào')
