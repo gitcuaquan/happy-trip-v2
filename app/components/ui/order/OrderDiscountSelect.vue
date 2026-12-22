@@ -91,9 +91,16 @@
               </span>
             </div>
 
+            <!-- Voucher riêng: ghi chú + mã voucher -->
+            <p
+              v-if="opt.type === 'IssuedVoucher' && (opt.voucher_note || opt.voucher_code)"
+              class="text-[11px] text-slate-500 mt-0.5"
+            >
+              {{ [opt.voucher_note, opt.voucher_code].filter(Boolean).join(' · ') }}
+            </p>
             <!-- Campaign name hoặc Balance info -->
             <p
-              v-if="opt.campaign_name"
+              v-else-if="opt.campaign_name"
               class="text-[11px] text-slate-500 mt-0.5"
             >
               {{ opt.campaign_name }}
@@ -114,7 +121,7 @@
                 name="i-lucide-clock"
                 class="size-3 shrink-0"
               />
-              HSD: {{ formatDate(opt.expires_at) }}
+              HSD {{ formatExpiry(opt) }}
             </p>
 
             <!-- Khách mới cần nhập SĐT người giới thiệu (chỉ hiển thị khi click chọn mục này hoặc đã áp dụng) -->
@@ -225,13 +232,16 @@ const emit = defineEmits<{
 
 const referrerPhoneInput = ref('')
 const appliedReferrerPhone = ref('')
+const pendingReferrerApply = ref(false)
 const localReferrerError = ref('')
 const selectedKey = ref<string>('none')
 const referrerInputRef = ref()
 
-// Tạo key định danh cho từng option
+// Tạo key định danh cho từng option (không dùng riêng type vì có thể có nhiều IssuedVoucher)
 function getOptionKey(opt: DiscountOption, idx: number): string {
-  if (opt.type === 'Voucher') return `voucher-${opt.campaign_id || idx}`
+  if (opt.type === 'Voucher') return `voucher-${opt.campaign_id ?? idx}`
+  if (opt.type === 'NewCustomer') return `new-customer-${opt.campaign_id ?? idx}`
+  if (opt.type === 'IssuedVoucher') return `issued-voucher-${opt.voucher_id ?? idx}`
   if (opt.type === 'ReferralCredit') return 'referral-credit'
   if (opt.type === 'ReferralWelcome') return 'referral-welcome'
   return `opt-${idx}`
@@ -265,9 +275,31 @@ function chooseOption(opt: DiscountOption, idx: number) {
   selectedKey.value = getOptionKey(opt, idx)
 
   if (opt.type === 'Voucher') {
+    if (!opt.campaign_id) {
+      chooseNone()
+      return
+    }
     emit('update:modelValue', {
       type: 'Voucher',
-      campaign_id: opt.campaign_id || ''
+      campaign_id: opt.campaign_id
+    })
+  } else if (opt.type === 'NewCustomer') {
+    if (!opt.campaign_id) {
+      chooseNone()
+      return
+    }
+    emit('update:modelValue', {
+      type: 'NewCustomer',
+      campaign_id: opt.campaign_id
+    })
+  } else if (opt.type === 'IssuedVoucher') {
+    if (!opt.voucher_id) {
+      chooseNone()
+      return
+    }
+    emit('update:modelValue', {
+      type: 'IssuedVoucher',
+      voucher_id: opt.voucher_id
     })
   } else if (opt.type === 'ReferralCredit') {
     emit('update:modelValue', {
@@ -297,6 +329,7 @@ function handleApplyReferrer() {
     return
   }
   appliedReferrerPhone.value = phone
+  pendingReferrerApply.value = true
   emit('applyReferrer', phone)
 }
 
@@ -304,12 +337,15 @@ function handleApplyReferrer() {
 watch(
   () => props.options,
   (newOpts) => {
-    // Nếu option ReferralWelcome vừa trở thành eligible sau khi apply referrer, tự động chọn nó
-    const welcomeOpt = newOpts.find(o => o.type === 'ReferralWelcome')
-    if (welcomeOpt?.eligible && appliedReferrerPhone.value) {
-      const idx = newOpts.indexOf(welcomeOpt)
-      chooseOption(welcomeOpt, idx)
-      return
+    // Chỉ tự chọn ReferralWelcome ngay sau khi khách bấm "Áp dụng" SĐT người giới thiệu
+    if (pendingReferrerApply.value) {
+      pendingReferrerApply.value = false
+      const welcomeOpt = newOpts.find(o => o.type === 'ReferralWelcome')
+      if (welcomeOpt?.eligible && appliedReferrerPhone.value) {
+        const idx = newOpts.indexOf(welcomeOpt)
+        chooseOption(welcomeOpt, idx)
+        return
+      }
     }
 
     // Nếu option đang chọn không còn hợp lệ, reset về 'none'
@@ -323,16 +359,12 @@ watch(
   { deep: true }
 )
 
-function formatDate(isoStr: string): string {
-  try {
-    const d = new Date(isoStr)
-    return d.toLocaleDateString('vi-VN', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric'
-    })
-  } catch {
-    return isoStr
+// Voucher (Voucher, NewCustomer, IssuedVoucher) trừ 1 giây theo GMT+7; ReferralCredit hiển thị thẳng
+function formatExpiry(opt: DiscountOption): string {
+  if (!opt.expires_at) return ''
+  if (opt.type === 'Voucher' || opt.type === 'NewCustomer' || opt.type === 'IssuedVoucher') {
+    return formatVoucherExpiryVN(opt.expires_at)
   }
+  return formatDateVN(opt.expires_at)
 }
 </script>

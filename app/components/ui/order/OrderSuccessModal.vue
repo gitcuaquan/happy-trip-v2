@@ -95,7 +95,9 @@
                 <span class="font-medium text-slate-800">{{ numberToCurrency(successData.price) }}</span>
               </div>
               <div class="flex justify-between text-emerald-600">
-                <span>Ưu đãi ({{ successData.discount.label || 'Voucher' }}):</span>
+                <span>
+                  Ưu đãi ({{ successData.discount.label || 'Voucher' }}<template v-if="successData.discount.voucher_code"> · {{ successData.discount.voucher_code }}</template>):
+                </span>
                 <span class="font-bold">−{{ numberToCurrency(successData.discount.amount) }}</span>
               </div>
             </div>
@@ -149,8 +151,12 @@ export interface SuccessData {
   discount?: {
     type?: string
     label?: string
+    campaign_id?: string
+    voucher_id?: string
+    voucher_code?: string
     amount?: number
     state?: string
+    state_label?: string
   }
 }
 

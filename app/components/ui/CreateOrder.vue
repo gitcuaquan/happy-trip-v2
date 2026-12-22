@@ -602,18 +602,31 @@ const selectedTripPrice = computed(() => {
 
 // Tính số tiền giảm giá đang chọn trên form
 const formSelectedAmount = computed(() => {
-  if (!formSelectedDiscount.value || !formSelectedDiscount.value.type) return 0
-  if (formSelectedDiscount.value.type === 'Voucher') {
+  const selected = formSelectedDiscount.value
+  if (!selected || !selected.type) return 0
+  if (selected.type === 'Voucher') {
     const v = formDiscountOptions.value.find(
-      o => o.type === 'Voucher' && o.campaign_id === (formSelectedDiscount.value as { type: 'Voucher', campaign_id: string }).campaign_id
+      o => o.type === 'Voucher' && o.campaign_id === selected.campaign_id
     )
     return v?.eligible ? (v.amount || 0) : 0
   }
-  if (formSelectedDiscount.value.type === 'ReferralCredit') {
+  if (selected.type === 'NewCustomer') {
+    const n = formDiscountOptions.value.find(
+      o => o.type === 'NewCustomer' && o.campaign_id === selected.campaign_id
+    )
+    return n?.eligible ? (n.amount || 0) : 0
+  }
+  if (selected.type === 'IssuedVoucher') {
+    const iv = formDiscountOptions.value.find(
+      o => o.type === 'IssuedVoucher' && o.voucher_id === selected.voucher_id
+    )
+    return iv?.eligible ? (iv.amount || 0) : 0
+  }
+  if (selected.type === 'ReferralCredit') {
     const c = formDiscountOptions.value.find(o => o.type === 'ReferralCredit')
     return c?.eligible ? (c.amount || 0) : 0
   }
-  if (formSelectedDiscount.value.type === 'ReferralWelcome') {
+  if (selected.type === 'ReferralWelcome') {
     const w = formDiscountOptions.value.find(o => o.type === 'ReferralWelcome')
     return w?.eligible ? (w.amount || 0) : 0
   }
@@ -679,7 +692,7 @@ async function submitLoggedInOrder() {
   formOrderError.value = ''
 
   const preview = getPreview(order.value.id_service)
-  const discountToSend = isDifferentPhone.value ? { type: null } : formSelectedDiscount.value
+  const discountToSend = isDifferentPhone.value ? null : formSelectedDiscount.value
 
   const payload: CreateOrderByAjaxPayload = {
     departure_city: order.value.departure_city,
@@ -696,7 +709,7 @@ async function submitLoggedInOrder() {
     price_guest: preview?.price_guest ?? 0,
     price: preview?.price_original ?? 0,
     note: order.value.note?.trim() || '',
-    discount: discountToSend || { type: null }
+    ...(discountToSend?.type ? { discount: discountToSend } : {})
   }
 
   try {

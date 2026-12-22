@@ -8,9 +8,17 @@
 
     <div class="p-4 space-y-2.5">
       <div class="flex items-start justify-between gap-3">
-        <p class="font-bold text-slate-800 leading-snug">
-          {{ voucher.campaign_name }}
-        </p>
+        <div class="min-w-0">
+          <p class="font-bold text-slate-800 leading-snug">
+            {{ cardTitle }}
+          </p>
+          <p
+            v-if="cardSubtitle"
+            class="text-xs text-slate-500 mt-0.5"
+          >
+            {{ cardSubtitle }}
+          </p>
+        </div>
         <UBadge
           :color="voucher.state === 'Available' ? 'success' : 'warning'"
           variant="subtle"
@@ -31,7 +39,10 @@
             name="i-lucide-check"
             class="size-4 text-primary shrink-0 mt-0.5"
           />
-          <span>
+          <span v-if="tier.min_price <= 0">
+            Giảm <b class="text-slate-800">{{ numberToCurrency(tier.amount) }}</b> mọi chuyến
+          </span>
+          <span v-else>
             Giảm <b class="text-slate-800">{{ numberToCurrency(tier.amount) }}</b>
             cho chuyến từ <b class="text-slate-800">{{ numberToCurrency(tier.min_price) }}</b>
           </span>
@@ -55,6 +66,26 @@ import type { CustomerVoucher, VoucherTier } from '~/type'
 const props = defineProps<{
   voucher: CustomerVoucher
 }>()
+
+const cardTitle = computed(() => {
+  if (props.voucher.type === 'IssuedVoucher') {
+    return props.voucher.voucher_note || 'Voucher riêng'
+  }
+  if (props.voucher.type === 'NewCustomer') {
+    return props.voucher.campaign_name || 'Ưu đãi khách mới'
+  }
+  return props.voucher.campaign_name || 'Voucher khách cũ'
+})
+
+const cardSubtitle = computed(() => {
+  if (props.voucher.type === 'IssuedVoucher') {
+    return props.voucher.voucher_code ? `Voucher riêng · ${props.voucher.voucher_code}` : 'Voucher riêng'
+  }
+  if (props.voucher.type === 'NewCustomer') {
+    return 'Ưu đãi khách mới'
+  }
+  return ''
+})
 
 // Reserved: hiển thị chuyến đang giữ voucher; còn lại dùng nhãn tiếng Việt từ API
 const statusLabel = computed(() =>

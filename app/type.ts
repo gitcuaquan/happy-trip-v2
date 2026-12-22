@@ -397,7 +397,7 @@ export interface UploadResponse {
 }
 
 // === VOUCHER & REFERRAL DISCOUNT TYPES ===
-export type DiscountOptionType = 'Voucher' | 'ReferralCredit' | 'ReferralWelcome'
+export type DiscountOptionType = 'Voucher' | 'IssuedVoucher' | 'NewCustomer' | 'ReferralCredit' | 'ReferralWelcome'
 
 export interface DiscountOption {
   type: DiscountOptionType
@@ -408,6 +408,9 @@ export interface DiscountOption {
   requires_referrer?: boolean
   campaign_id?: string
   campaign_name?: string
+  voucher_id?: string
+  voucher_code?: string
+  voucher_note?: string
   expires_at?: string
   available_balance?: number
   credit_count?: number
@@ -415,6 +418,8 @@ export interface DiscountOption {
 
 export type OrderDiscountInput
   = | { type: 'Voucher', campaign_id: string }
+    | { type: 'IssuedVoucher', voucher_id: string }
+    | { type: 'NewCustomer', campaign_id: string }
     | { type: 'ReferralCredit' }
     | { type: 'ReferralWelcome', referrer_phone: string }
     | { type: null }
@@ -450,14 +455,19 @@ export interface CreateOrderByAjaxResponse {
   discount?: {
     type: DiscountOptionType
     label: string
+    campaign_id?: string
+    voucher_id?: string
+    voucher_code?: string
     amount: number
     state?: string
+    state_label?: string
   }
 }
 
 // === TRANG "ƯU ĐÃI CỦA TÔI" (VOUCHER & SỐ DƯ GIỚI THIỆU) ===
 
 export type VoucherOfferState = 'Available' | 'Reserved'
+export type CustomerVoucherType = 'Voucher' | 'NewCustomer' | 'IssuedVoucher'
 
 export interface VoucherTier {
   min_price: number
@@ -466,15 +476,19 @@ export interface VoucherTier {
 
 // GET api/customer_app/vouchers — mỗi phần tử là 1 voucher còn dùng được / đang giữ cho chuyến
 export interface CustomerVoucher {
-  campaign_id: string
-  campaign_name: string
+  type?: CustomerVoucherType
+  campaign_id?: string
+  campaign_name?: string
+  voucher_id?: string
+  voucher_code?: string
+  voucher_note?: string
   issued_at: string
   expires_at: string
   tiers: VoucherTier[]
   state: VoucherOfferState
   status: string
-  order_id: string | null
-  order_short_id: string | null
+  order_id?: string | null
+  order_short_id?: string | null
 }
 
 export interface ReferralCreditSummary {

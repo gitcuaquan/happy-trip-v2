@@ -69,8 +69,8 @@
                 class="grid grid-cols-1 lg:grid-cols-2 gap-3"
               >
                 <OfferVoucherCard
-                  v-for="voucher in vouchers"
-                  :key="voucher.campaign_id"
+                  v-for="(voucher, idx) in vouchers"
+                  :key="getVoucherKey(voucher, idx)"
                   :voucher="voucher"
                 />
               </div>
@@ -89,7 +89,7 @@
                   Bạn chưa có voucher
                 </p>
                 <p class="text-gray-400 text-xs mt-1">
-                  Voucher dành cho khách cũ sẽ xuất hiện tại đây.
+                  Voucher và ưu đãi của bạn sẽ xuất hiện tại đây.
                 </p>
               </div>
             </section>
@@ -137,6 +137,11 @@ useSeoMeta({
   title: 'Ưu đãi của tôi',
   description: 'Xem voucher và số dư giới thiệu của bạn trên Happy Trip.'
 })
+
+function getVoucherKey(voucher: CustomerVoucher, idx: number): string {
+  if (voucher.type === 'IssuedVoucher') return `issued-${voucher.voucher_id || idx}`
+  return `${voucher.type || 'voucher'}-${voucher.campaign_id || idx}`
+}
 
 /** Lỗi 400 trả dạng text — lấy nguyên văn để hiển thị */
 function extractErrorMessage(error: unknown): string {

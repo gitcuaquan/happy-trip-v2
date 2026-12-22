@@ -390,9 +390,9 @@ async function confirmOTP() {
       options = []
     }
 
-    discountOptions.value = options
+    discountOptions.value = Array.isArray(options) ? options : []
 
-    if (!options || options.length === 0) {
+    if (!discountOptions.value.length) {
       // Danh sách ưu đãi rỗng -> Đặt xe ngay qua by-ajax
       await executeOrderByAjax(res.token, { type: null })
     } else {
@@ -449,7 +449,7 @@ async function executeOrderByAjax(authToken: string, discount: OrderDiscountInpu
     price_guest: preview?.price_guest ?? 0,
     price: preview?.price_original ?? 0,
     note: props.order.note?.trim() || '',
-    discount: discount || { type: null }
+    ...(discount?.type ? { discount } : {})
   }
 
   try {
@@ -491,9 +491,10 @@ async function executeOrderByAjax(authToken: string, discount: OrderDiscountInpu
     // Khi gặp lỗi ưu đãi, không có đơn nào được tạo: gọi lại discount-options, cho khách chọn lại
     if (step.value === 'discount') {
       try {
-        discountOptions.value = await orderService.getDiscountOptions(authToken, {
+        const refreshed = await orderService.getDiscountOptions(authToken, {
           price_guest_after: savedPrice.value
         })
+        discountOptions.value = Array.isArray(refreshed) ? refreshed : []
       } catch (e) {
         console.error('Không thể tải lại discount options:', e)
       }
